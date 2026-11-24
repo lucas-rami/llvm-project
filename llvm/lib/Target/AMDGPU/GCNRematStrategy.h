@@ -40,7 +40,8 @@ namespace llvm {
 /// 5. The register is not used by or using another register that is going to be
 ///    rematerialized.
 class GCNRematStrategy {
-  using RegionBoundaries = Rematerializer::RegionBoundaries;
+  using RegionBoundaries =
+      std::pair<MachineBasicBlock::iterator, MachineBasicBlock::iterator>;
   using RegisterIdx = Rematerializer::RegisterIdx;
 
 public:
@@ -52,8 +53,9 @@ public:
                    MutableArrayRef<GCNRPTracker::LiveRegSet> LiveIns,
                    MutableArrayRef<GCNRPTracker::LiveRegSet> LiveOuts,
                    LiveIntervals &LIS, const MachineBlockFrequencyInfo &MBFI)
-      : Regions(Regions, LiveIns, LiveOuts, LIS, MBFI, MF.getRegInfo()),
-        Remater(MF, Regions, LIS), MF(MF), MRI(MF.getRegInfo()), LIS(LIS) {}
+      : Remater(MF, LIS), Regions(Remater, Regions, LiveIns, LiveOuts, LIS,
+                                  MBFI, MF.getRegInfo()),
+        MF(MF), MRI(MF.getRegInfo()), LIS(LIS) {}
 
   /// Rematerializes with the goal of reducing the maximum pressure in all \ref
   /// Regions to \p MaxSGPRs SGPRs and \p MaxVGPRs VGPRs. \p SpillReduction
@@ -84,21 +86,131 @@ public:
   void rollbackRecordedRemats();
 
 private:
-  /// Groups information about code regions to rematerialize across.
-  struct RematRegions {
-    /// Boundaries of regions across which the strategy rematerializes.
-    /// FIXME: the rematerializer updates them when necessary, but the strategy
-    /// should be responsible for that.
-    ArrayRef<RegionBoundaries> Bounds;
+  /// Rematerializer listener that exposes and performs rematerializations
+  /// across user-provided code regions instead of machine basic blocks.
+  ///
+  /// A region is simply a pair of MBB iterators encoding a range of machine
+  /// instructions. The first iterator (beginning of the region) is inclusive
+  /// whereas the second iterator (end of the region) is exclusive and can
+  /// either point to a MBB's end sentinel or an actual MI (not necessarily a
+  /// terminator). Regions must be non-empty, cannot overlap, and cannot contain
+  /// terminators. However, they do not have to cover the whole function.
+  ///
+  /// The API uses dense unsigned integers starting at 0 to reference regions.
+  /// These map directly to the indices of the corresponding regions in the
+  /// region vector passed during construction.
+  ///
+  /// Registers that can be rematerialized across regions (called
+  /// region-rematerializable) have a couple of extra constraints:
+  /// 1. Their definitions must all be in the same tracked region.
+  /// 2. All their users must be inside tracked regions.
+  ///
+  /// All rematerializations must happen through \ref rematerializeToRegion
+  /// after the listener is attached to \ref Remater.
+  class RematRegions : public Rematerializer::Listener {
+  public:
+    using DependencyReuseInfo = Rematerializer::DependencyReuseInfo;
 
-    RematRegions(ArrayRef<RegionBoundaries> Regions,
+    /// Extra region-related information for a rematerializable register.
+    struct RegInfo {
+      /// Region containing all of the register's defining instructions.
+      unsigned DefRegion;
+
+      using RegionUsers = SmallDenseSet<MachineInstr *, 4>;
+      /// Uses of the register, mapped by region. Users that also define a part
+      /// of the register are considered defs and not accounted for here.
+      SmallDenseMap<unsigned, RegionUsers, 2> Uses;
+
+      RegInfo(unsigned DefRegion) : DefRegion(DefRegion) {}
+
+      bool hasUsersInDefRegion() const {
+        return !Uses.empty() && Uses.contains(DefRegion);
+      }
+
+      bool hasUsersOutsideDefRegion() const {
+        if (Uses.empty())
+          return false;
+        return Uses.size() > 1 || Uses.begin()->first != DefRegion;
+      }
+
+      /// Returns the first and last user of the register in region \p
+      /// UseRegion. If the register has no user in the region, returns a pair
+      /// of nullptr's.
+      std::pair<MachineInstr *, MachineInstr *>
+      getRegionUseBounds(unsigned UseRegion, const LiveIntervals &LIS) const;
+
+    private:
+      void addUser(MachineInstr &MI, unsigned Region) {
+        Uses[Region].insert(&MI);
+      }
+      void eraseUser(MachineInstr &MI, unsigned Region) {
+        auto Users = Uses.find(Region);
+        if (Users == Uses.end())
+          return;
+        RegionUsers &RUsers = Users->getSecond();
+        RUsers.erase(&MI);
+        if (RUsers.empty())
+          Uses.erase(Region);
+      }
+
+      friend RematRegions;
+    };
+
+    RematRegions(Rematerializer &Remater,
+                 MutableArrayRef<RegionBoundaries> Regions,
                  MutableArrayRef<GCNRPTracker::LiveRegSet> LiveIns,
                  MutableArrayRef<GCNRPTracker::LiveRegSet> LiveOuts,
                  LiveIntervals &LIS, const MachineBlockFrequencyInfo &MBFI,
                  const MachineRegisterInfo &MRI);
 
+    void rematerializerNoteRegCreated(const Rematerializer &Remater,
+                                      RegisterIdx RegIdx) override;
+
+    void rematerializerNoteRegWillBeDeleted(const Rematerializer &Remater,
+                                            RegisterIdx RegIdx) override;
+
+    void rematerializerNoteMIWillBeDeleted(const Rematerializer &Remater,
+                                           MachineInstr &MI) override {
+      deleteUntrackedMI(MI);
+    }
+
+    void rematerializerNoteUserWillBeTransferred(const Rematerializer &Remater,
+                                                 RegisterIdx FromRegIdx,
+                                                 RegisterIdx ToRegIdx,
+                                                 MachineInstr &UseMI) override;
+
+    /// After the underlying rematerializer was itself analyzed, gathers
+    /// region-related information for all rematerializable registers and starts
+    /// listening.
+    void attach();
+
+    /// Rematerializes register \p RootIdx just before its first user inside
+    /// region \p RegionIdx (or at the end of the region if it has no user),
+    /// transfers all its users in the region to the new register, and returns
+    /// the latter's index. The root's dependency DAG is rematerialized or
+    /// re-used according to \p DRI.
+    ///
+    /// When the method returns, \p DRI contains additional entries for non-root
+    /// registers of the root's dependency DAG that needed to be rematerialized
+    /// along the root. References to \ref Rematerializer::Reg should be
+    /// considered invalidated by calls to this method.
+    RegisterIdx rematerializeToRegion(RegisterIdx RootIdx, unsigned RegionIdx,
+                                      DependencyReuseInfo &DRI);
+
+    /// Returns region-based information for rematerializable register \p RegIdx
+    /// if it is region-rematerializable, otherwise \ref std::nullopt.
+    const std::optional<RegInfo> &getRegionReg(RegisterIdx RegIdx) const {
+      assert(RegIdx < Regs.size() && "out of bounds");
+      return Regs[RegIdx];
+    }
+
+    const std::pair<const Rematerializer::Reg &, const std::optional<RegInfo> &>
+    getFullReg(RegisterIdx RegIdx) const {
+      return {Remater.getReg(RegIdx), getRegionReg(RegIdx)};
+    }
+
     /// Returns the number of rematerialization regions.
-    unsigned size() const { return Bounds.size(); }
+    unsigned size() const { return Regions.size(); }
 
     uint64_t getFrequency(unsigned RegionIdx) const {
       return Frequencies[RegionIdx];
@@ -144,6 +256,35 @@ private:
 
   private:
     static const uint64_t FreqScaleFactor = 1024;
+    /// Sentinel value indicating no region.
+    static constexpr unsigned NoRegion = ~0;
+
+    /// The underlying block-based rematerializer.
+    Rematerializer &Remater;
+    /// Region-rematerializable registers, in the same order as the
+    /// rematerializer's registers. \ref std::nullopt when the corresponding
+    /// register does not honor the listener's constraints.
+    SmallVector<std::optional<RegInfo>> Regs;
+    /// Region currently being rematerialized to.
+    unsigned RematToRegion = NoRegion;
+
+    /// Tracking data for a rematerialization region.
+    struct Region {
+      /// Beginning (inclusive) and end (exclusive) of the region. Cannot be
+      /// empty at the beginning but can become empty through
+      /// rematerializations.
+      RegionBoundaries &Bounds;
+      /// Parent block.
+      MachineBasicBlock *MBB = nullptr;
+      /// Index of previous region in the block, if any.
+      unsigned Prev = NoRegion;
+      /// Index of next region in the block, if any.
+      unsigned Next = NoRegion;
+
+      Region(RegionBoundaries &Bounds) : Bounds(Bounds) {}
+    };
+    /// All rematerialization regions.
+    SmallVector<Region> Regions;
 
     /// Current live-ins and live-outs for each region.
     MutableArrayRef<GCNRPTracker::LiveRegSet> LiveIns, LiveOuts;
@@ -154,6 +295,25 @@ private:
 
     LiveIntervals &LIS;
     const MachineRegisterInfo &MRI;
+
+    /// Updates region boundaries and register users before the rematerializer
+    /// deletes \p DelMI. This performs a linear scan over regions to determine
+    /// the region (if any) the instruction is a part of so it is relatively
+    /// slow. This is necessary to handle dead-def elimination correctly.
+    void deleteUntrackedMI(MachineInstr &DelMI);
+
+    /// Changes the beginning of region \p RegionIdx to \p NewBound. This also
+    /// updates the previous region(s) in the same block when they share the
+    /// same old bound. Returns the index of the earliest region whose bounds
+    /// changed.
+    unsigned changeRegionBegin(unsigned RegionIdx,
+                               MachineBasicBlock::iterator NewBound);
+
+    /// Changes the ending of region \p RegionIdx to \p NewBound. This also
+    /// updates the next region(s) in the same block when they share the same
+    /// old bound. Returns the index of the latest region whose bounds changed.
+    unsigned changeRegionEnd(unsigned RegionIdx,
+                             MachineBasicBlock::iterator NewBound);
   };
 
   /// Tracks progress in reducing register pressure against a target.
@@ -217,8 +377,7 @@ private:
     /// Initializes the candidate with state-independent characteristics.
     /// This doesn't update the actual score (call \ref update for this).
     /// Note: LiveIn/LiveOut must be pre-populated before calling this.
-    void init(const RematRegions &RF, const Rematerializer &Remater,
-              const MachineRegisterInfo &MRI);
+    void init(const RematRegions &Regions, const MachineRegisterInfo &MRI);
 
     /// Updates the rematerialization's score w.r.t. the current \p Targets.
     void update(const RematTargets &Targets);
@@ -227,8 +386,8 @@ private:
     /// least one region with excess RP.
     bool maybeBeneficial(const RematTargets &Targets) const;
 
-    /// Rematerializes the candidate using the \p Remater.
-    void rematerialize(Rematerializer &Remater) const;
+    /// Rematerializes the candidate across \p Regions.
+    void rematerialize(RematRegions &Regions) const;
 
     /// Returns whether the current score is null, indicating the
     /// rematerialization is useless.
@@ -300,13 +459,10 @@ private:
     RematRecorder(Rematerializer &Remater) { Remater.addListener(&Listener); }
   };
 
-  /// Code regions to rematerialize across. Region bounds are updated by the
-  /// rematerializer as necessary when rematerializations occur at region
-  /// boundaries.
-  RematRegions Regions;
-  /// Rematerializer, initialized with the same rematerialization regions as the
-  /// strategy.
+  /// Block-based rematerializer.
   Rematerializer Remater;
+  /// Region-based rematerialization and tracking.
+  RematRegions Regions;
   /// Candidates for rematerializations.
   SmallVector<RematCandidate, 0> Candidates;
   /// Whether candidates were already created, implying that the rematerializer

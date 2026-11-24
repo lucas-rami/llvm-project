@@ -15,6 +15,7 @@
 #define LLVM_CODEGEN_REMATERIALIZER_H
 
 #include "llvm/ADT/PointerUnion.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/LiveRangeEdit.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
@@ -30,7 +31,7 @@ namespace llvm {
 /// At the moment this supports rematerializing registers that meet all of the
 /// following constraints.
 /// 1. The register is virtual.
-/// 2. The register is defined within a single region---potentially over
+/// 2. The register is defined within a single block---potentially over
 ///    multiple MIs---and isn't used by a MI that is not defining part of the
 ///    register before its last defining MI. This restriction essentially means
 ///    that, if the rematerializer only ever rematerializes all the defs of a
@@ -40,8 +41,7 @@ namespace llvm {
 /// 3. All defining instructions are deemed rematerializable by the TII and
 ///    don't have any physical register use that is both non-constant and
 ///    non-ignorable.
-/// 4. The register has at least one non-debug use that is inside a region (see
-///    below for what we consider to be a region).
+/// 4. The register has at least one non-debug use after its last def.
 ///
 /// Rematerializable registers (represented by \ref Rematerializer::Reg) form a
 /// DAG of their own, with every register having incoming edges from all
@@ -66,21 +66,8 @@ namespace llvm {
 /// which perform actual rematerializations should however be assumed to
 /// invalidate addresses to \ref Rematerializer::Reg objects.
 ///
-/// The rematerializer tracks def/use points of registers based on regions.
-/// These are alike the regions the machine scheduler works on. A region is
-/// simply a pair on MBB iterators encoding a range of machine instructions. The
-/// first iterator (beginning of the region) is inclusive whereas the second
-/// iterator (end of the region) is exclusive and can either point to a MBB's
-/// end sentinel or an actual MI (not necessarily a terminator). Regions must be
-/// non-empty, cannot overlap, and cannot contain terminators. However, they do
-/// not have to cover the whole function.
-///
-/// The API uses dense unsigned integers starting at 0 to reference regions.
-/// These map directly to the indices of the corresponding regions in the region
-/// vector passed during construction.
-///
 /// The rematerializer supports rematerializing arbitrary complex DAGs of
-/// registers to regions where these registers are used, with the option of
+/// registers to blocks where these registers are used, with the option of
 /// re-using non-root registers or their previous rematerializations instead of
 /// rematerializing them again.
 ///
@@ -117,27 +104,24 @@ public:
   /// by and queried from the rematerializer, whereas rematerializable ones are
   /// part of this struct and identified through their register index.
   ///
-  /// A rematerializable register also has an arbitrary number of users in an
-  /// arbitrary number of regions, potentially including its own defining
-  /// region. When rematerializations lead to operand changes in users, a
-  /// register may find itself without any user left, at which point the
-  /// rematerializer deletes it (emptying \ref Reg::Defs).
+  /// When rematerializations lead to a rematerializable register losing all its
+  /// uses, the rematerializer deletes it (emptying \ref Reg::Defs).
   struct Reg {
     /// All instructions that define the register, in program order.
     SmallVector<MachineInstr *, 1> Defs;
-    /// Defining region of the register.
-    unsigned DefRegion;
     /// The rematerializable register's lane bitmask.
     LaneBitmask Mask;
-
-    using RegionUsers = SmallDenseSet<MachineInstr *, 4>;
-    /// Uses of the register, mapped by region. Users that also define a part of
-    /// the register are considered defs and not accounted for here.
-    SmallDenseMap<unsigned, RegionUsers, 2> Uses;
-
     /// This register's rematerializable dependencies, one per unique
     /// rematerializable register operand over all definitions.
     SmallVector<RegisterIdx, 2> Dependencies;
+
+    /// Returns all unique users of the register's last def. Instructions that
+    /// define part of the register are not considered users.
+    LLVM_ABI SmallVector<MachineInstr *>
+    users(const MachineRegisterInfo &MRI) const;
+
+    /// Returns whether the register has any user of its last def.
+    LLVM_ABI bool hasUser(const MachineRegisterInfo &MRI) const;
 
     MachineInstr *getFirstDef() const { return Defs.front(); }
     MachineInstr *getLastDef() const { return Defs.back(); }
@@ -150,14 +134,9 @@ public:
       return DefMI->getOperand(0).getReg();
     }
 
-    bool hasUsersInDefRegion() const {
-      return !Uses.empty() && Uses.contains(DefRegion);
-    }
-
-    bool hasUsersOutsideDefRegion() const {
-      if (Uses.empty())
-        return false;
-      return Uses.size() > 1 || Uses.begin()->first != DefRegion;
+    MachineBasicBlock &getDefMBB() const {
+      assert(isAlive() && "register must be alive");
+      return *getFirstDef()->getParent();
     }
 
     /// Returns the index of \p DefMI in the register's definitions order.
@@ -167,23 +146,14 @@ public:
       return std::distance(Defs.begin(), find(Defs, DefMI));
     }
 
-    /// Returns the first and last user of the register in region \p UseRegion.
-    /// If the register has no user in the region, returns a pair of nullptr's.
-    LLVM_ABI std::pair<MachineInstr *, MachineInstr *>
-    getRegionUseBounds(unsigned UseRegion, const LiveIntervals &LIS) const;
-
     bool isAlive() const { return !Defs.empty(); }
 
   private:
-    void addUser(MachineInstr *MI, unsigned Region);
-    void addUsers(const RegionUsers &NewUsers, unsigned Region);
-    void eraseUser(MachineInstr *MI, unsigned Region);
-
-    /// Erases user \p MI from region \p Region if it exists. Returns whether \p
-    /// MI was actually deleted.
-    bool tryEraseUser(MachineInstr *MI, unsigned Region);
-
-    friend Rematerializer;
+    /// Whether \p MI, which must read the register, is a user of its last def
+    /// i.e., is not one of its defining instructions.
+    bool isUser(const MachineInstr &MI) const {
+      return MI.getParent() != &getDefMBB() || !is_contained(Defs, &MI);
+    }
   };
 
   /// Rematerializer listener. Defines overridable hooks that allow to catch
@@ -194,11 +164,11 @@ public:
   public:
     using RegisterIdx = Rematerializer::RegisterIdx;
 
-    /// Called just after register \p NewRegIdx is created (following a
-    /// rematerialization). At this point the rematerialization exists in the \p
-    /// Remater state and the MIR but does not yet have any user.
+    /// Called just after register \p RegIdx is created following a
+    /// rematerialization or a re-creation. At this point the register exists in
+    /// the \p Remater state and the MIR but does not yet have any user.
     virtual void rematerializerNoteRegCreated(const Rematerializer &Remater,
-                                              RegisterIdx NewRegIdx) {}
+                                              RegisterIdx RegIdx) {}
 
     /// Called just before register \p RegIdx is deleted from the MIR. At this
     /// point the register still exists in the MIR but no longer has any user.
@@ -212,6 +182,12 @@ public:
     rematerializerNoteMIWillBeDeleted(const Rematerializer &Remater,
                                       MachineInstr &MI) {}
 
+    /// Called just before user \p UserMI has all its uses of register \p
+    /// FromRegIdx replaced with register \p ToRegIdx.
+    virtual void rematerializerNoteUserWillBeTransferred(
+        const Rematerializer &Remater, RegisterIdx FromRegIdx,
+        RegisterIdx ToRegIdx, MachineInstr &UserMI) {}
+
     virtual ~Listener() = default;
 
   private:
@@ -221,27 +197,16 @@ public:
   /// Error value for register indices.
   static constexpr unsigned NoReg = ~0;
 
-  /// A region's boundaries i.e. a pair of instruction bundle iterators. The
-  /// lower boundary is inclusive, the upper boundary is exclusive.
-  using RegionBoundaries =
-      std::pair<MachineBasicBlock::iterator, MachineBasicBlock::iterator>;
-
   using RematsOf = SmallDenseSet<RegisterIdx, 4>;
 
   /// Simply initializes some internal state, does not identify
   /// rematerialization candidates.
-  Rematerializer(MachineFunction &MF,
-                 MutableArrayRef<RegionBoundaries> RegionBounds,
-                 LiveIntervals &LIS)
-      : MRI(MF.getRegInfo()), LIS(LIS), TII(*MF.getSubtarget().getInstrInfo()),
-        TRI(TII.getRegisterInfo()) {
-    Regions.reserve(RegionBounds.size());
-    for (RegionBoundaries &Bounds : RegionBounds)
-      Regions.push_back(Bounds);
-  }
+  Rematerializer(MachineFunction &MF, LiveIntervals &LIS)
+      : MF(MF), TII(*MF.getSubtarget().getInstrInfo()),
+        TRI(TII.getRegisterInfo()), MRI(MF.getRegInfo()), LIS(LIS) {}
 
   /// Goes through the whole MF and identifies all rematerializable registers.
-  /// Returns whether there is any rematerializable register in regions.
+  /// Returns whether there is any rematerializable register in the function.
   LLVM_ABI bool analyze();
 
   /// Adds a new listener to the rematerializer.
@@ -274,12 +239,6 @@ public:
     RegisterIdx OrigIdx = getOriginOrSelf(RegIdx);
     return !getReg(OrigIdx).isAlive() && !Rematerializations.contains(OrigIdx);
   }
-
-  const RegionBoundaries &getRegion(RegisterIdx RegionIdx) const {
-    assert(RegionIdx < Regions.size() && "out of bounds");
-    return Regions[RegionIdx].Bounds;
-  }
-  unsigned getNumRegions() const { return Regions.size(); }
 
   /// Whether register \p RegIdx is an original register.
   bool isOriginalRegister(RegisterIdx RegIdx) const {
@@ -315,6 +274,13 @@ public:
   /// index in the \ref Regs vector. Otherwise returns \ref
   /// Rematerializer::NoReg.
   LLVM_ABI RegisterIdx getDefRegIdx(const MachineInstr &MI) const;
+
+  /// Returns the rematerializable register index corresponding to \p Reg, or
+  /// \ref Rematerializer::NoReg if none exists.
+  RegisterIdx getRegIdx(Register Reg) const {
+    auto RegIdx = RegToIdx.find(Reg);
+    return RegIdx == RegToIdx.end() ? NoReg : RegIdx->second;
+  }
 
   /// When rematerializating a register (called the "root" register in this
   /// context) to a given position, we must decide what to do with all its
@@ -367,36 +333,22 @@ public:
     }
   };
 
-  /// Rematerializes register \p RootIdx just before its first user inside
-  /// region \p UseRegion (or at the end of the region if it has no user),
-  /// transfers all its users in the region to the new register, and returns the
-  /// latter's index. The root's dependency DAG is rematerialized or re-used
-  /// according to \p DRI.
-  ///
-  /// When the method returns, \p DRI contains additional entries for non-root
-  /// registers of the root's dependency DAG that needed to be rematerialized
-  /// along the root. References to \ref Rematerializer::Reg should be
-  /// considered invalidated by calls to this method.
-  LLVM_ABI RegisterIdx rematerializeToRegion(RegisterIdx RootIdx,
-                                             unsigned UseRegion,
-                                             DependencyReuseInfo &DRI);
-
   /// Rematerializes register \p RootIdx before position \p InsertPos in \p
-  /// UseRegion and returns the new register's index. The root's dependency DAG
-  /// is rematerialized or re-used according to \p DRI.
+  /// MBB and returns the new register's index. The root's dependency DAG is
+  /// rematerialized or re-used according to \p DRI.
   ///
   /// When the method returns, \p DRI contains additional entries for non-root
   /// registers of the root's dependency DAG that needed to be rematerialized
   /// along the root. References to \ref Rematerializer::Reg should be
   /// considered invalidated by calls to this method.
   LLVM_ABI RegisterIdx rematerializeToPos(RegisterIdx RootIdx,
-                                          unsigned UseRegion,
+                                          MachineBasicBlock &MBB,
                                           MachineBasicBlock::iterator InsertPos,
                                           DependencyReuseInfo &DRI);
 
-  /// Rematerializes register \p RegIdx before \p InsertPos in \p UseRegion,
-  /// adding the new rematerializable register to the backing vector \ref Regs
-  /// and returning its index inside the vector. Sets the new register's
+  /// Rematerializes register \p RegIdx before \p InsertPos in \p MBB, adding
+  /// the new rematerializable register to the backing vector \ref Regs and
+  /// returning its index inside the vector. Sets the new register's
   /// rematerializable dependencies to \p Dependencies (these are assumed to
   /// already exist in the MIR) and its unrematerializable dependencies to the
   /// same as \p RegIdx. The new register initially has no user. Since the
@@ -404,39 +356,38 @@ public:
   /// considered invalidated across calls to this method unless the vector can
   /// be guaranteed to have enough space for an extra element.
   LLVM_ABI RegisterIdx
-  rematerializeReg(RegisterIdx RegIdx, unsigned UseRegion,
+  rematerializeReg(RegisterIdx RegIdx, MachineBasicBlock &MBB,
                    MachineBasicBlock::iterator InsertPos,
                    SmallVectorImpl<RegisterIdx> &&Dependencies);
 
   /// Re-creates each defining instruction of a previously deleted register \p
   /// RegIdx before each position in \p Positions (one position per defining
-  /// instruction, in the same order). Positions must be in the same region as
-  /// the deleted register, and earlier than all uses of the register in the
-  /// region. \p DefReg must be the original virtual register that \p RegIdx
-  /// used to define. Rematerializable dependencies are assumed to already exist
-  /// in the MIR.
+  /// instruction, in the same order) in block \p MBB. Positions must be in the
+  /// same block as the deleted register, and earlier than all uses of the
+  /// register in the block. \p DefReg must be the original virtual register
+  /// that \p RegIdx used to define. Rematerializable dependencies are assumed
+  /// to already exist in the MIR.
   LLVM_ABI void recreateReg(RegisterIdx RegIdx,
                             ArrayRef<MachineBasicBlock::iterator> Positions,
-                            Register DefReg);
+                            Register DefReg, MachineBasicBlock &MBB);
 
-  /// Transfers all users of register \p FromRegIdx in region \p UseRegion to \p
-  /// ToRegIdx, the latter of which must be a rematerialization of the former or
-  /// have the same origin register. Users in \p UseRegion must be reachable
-  /// from \p ToRegIdx.
-  LLVM_ABI void transferRegionUsers(RegisterIdx FromRegIdx,
-                                    RegisterIdx ToRegIdx, unsigned UseRegion);
-
-  /// Transfers user \p UserMI in region \p UserRegion from register \p
-  /// FromRegIdx to \p ToRegIdx, the latter of which must be a rematerialization
-  /// of the former or have the same origin register. \p UserMI must be a direct
-  /// user of \p FromRegIdx. \p UserMI must be reachable from \p ToRegIdx.
-  LLVM_ABI void transferUser(RegisterIdx FromRegIdx, RegisterIdx ToRegIdx,
-                             unsigned UserRegion, MachineInstr &UserMI);
-
-  /// Transfers all users of register \p FromRegIdx to register \p ToRegIdx, the
+  /// Transfers user \p UserMI from register \p FromRegIdx to \p ToRegIdx, the
   /// latter of which must be a rematerialization of the former or have the same
-  /// origin register. Users of \p FromRegIdx must be reachable from \p
-  /// ToRegIdx.
+  /// origin register. \p UserMI must be a direct user of \p FromRegIdx and
+  /// reachable from \p ToRegIdx.
+  LLVM_ABI void transferUser(RegisterIdx FromRegIdx, RegisterIdx ToRegIdx,
+                             MachineInstr &UserMI);
+
+  /// Transfers all \p Users from register \p FromRegIdx to \p ToRegIdx, the
+  /// latter of which must be a rematerialization of the former or have the same
+  /// origin register. All \p Users must be direct users of \p FromRegIdx and
+  /// reachable from \p ToRegIdx.
+  LLVM_ABI void transferUsers(RegisterIdx FromRegIdx, RegisterIdx ToRegIdx,
+                              ArrayRef<MachineInstr *> Users);
+
+  /// Transfers all users of register \p FromRegIdx to \p ToRegIdx, the latter
+  /// of which must be a rematerialization of the former or have the same origin
+  /// register. All users must be reachable from \p ToRegIdx.
   LLVM_ABI void transferAllUsers(RegisterIdx FromRegIdx, RegisterIdx ToRegIdx);
 
   /// Determines whether (sub-)register operand \p MO has the same value at
@@ -452,20 +403,12 @@ public:
                                      SlotIndex RefSlot,
                                      ArrayRef<SlotIndex> Uses) const;
 
-  /// Finds the closest rematerialization of register \p RegIdx in region \p
-  /// Region that exists before slot \p Before. If no such rematerialization
-  /// exists, returns \ref Rematerializer::NoReg.
-  LLVM_ABI RegisterIdx findRematInRegion(RegisterIdx RegIdx, unsigned Region,
-                                         SlotIndex Before) const;
-
   LLVM_ABI Printable printDependencyDAG(RegisterIdx RootIdx) const;
   LLVM_ABI Printable printID(RegisterIdx RegIdx) const;
-  LLVM_ABI Printable printRematReg(RegisterIdx RegIdx, bool SkipRegions = false,
+  LLVM_ABI Printable printRematReg(RegisterIdx RegIdx, bool SkipBlocks = false,
                                    unsigned DefIdx = 0) const;
   LLVM_ABI Printable printRegUsers(RegisterIdx RegIdx) const;
-  LLVM_ABI Printable
-  printUser(const MachineInstr *MI,
-            std::optional<unsigned> UseRegion = std::nullopt) const;
+  LLVM_ABI Printable printUser(const MachineInstr *MI) const;
 
 private:
   struct LLVM_ABI DeadDefDelegate : LiveRangeEdit::Delegate {
@@ -474,10 +417,11 @@ private:
     void LRE_WillEraseInstruction(MachineInstr *MI) override;
   };
 
-  MachineRegisterInfo &MRI;
-  LiveIntervals &LIS;
+  const MachineFunction &MF;
   const TargetInstrInfo &TII;
   const TargetRegisterInfo &TRI;
+  MachineRegisterInfo &MRI;
+  LiveIntervals &LIS;
   SmallPtrSet<Listener *, 1> Listeners;
 
   void noteRegCreated(RegisterIdx RegIdx) const {
@@ -493,6 +437,13 @@ private:
   void noteMIWillBeDeleted(MachineInstr &MI) const {
     for (Listener *Listen : Listeners)
       Listen->rematerializerNoteMIWillBeDeleted(*this, MI);
+  }
+
+  void noteUserWillBeTransferred(RegisterIdx FromIdx, RegisterIdx ToIdx,
+                                 MachineInstr &UserMI) const {
+    for (Listener *Listen : Listeners)
+      Listen->rematerializerNoteUserWillBeTransferred(*this, FromIdx, ToIdx,
+                                                      UserMI);
   }
 
   /// Rematerializable registers identified since the rematerializer's creation,
@@ -520,42 +471,9 @@ private:
   /// in the MIR.
   DenseMap<Register, RegisterIdx> RegToIdx;
 
-  /// Tracking data for a rematerialization region.
-  struct RematRegion {
-    /// Sentinel region index to indicate "no region".
-    static constexpr unsigned NoRegion = ~0;
-
-    /// Beginning (inclusive) and end (exclusive) of the region. Cannot be empty
-    /// at the beginning but can become empty through rematerializations.
-    RegionBoundaries &Bounds;
-    /// Parent block.
-    MachineBasicBlock *MBB = nullptr;
-    /// Index of previous region in the block, if any.
-    unsigned Prev = NoRegion;
-    /// Index of next region in the block, if any.
-    unsigned Next = NoRegion;
-
-    RematRegion(RegionBoundaries &Bounds) : Bounds(Bounds) {}
-  };
-  /// All rematerialization regions.
-  SmallVector<RematRegion> Regions;
-
-  /// Changes the beginning of region \p RegionIdx to \p NewBound. This also
-  /// updates the previous region(s) in the same block when they share the same
-  /// old bound. Returns the index of the earliest region whose bounds changed.
-  unsigned changeRegionBegin(unsigned RegionIdx,
-                             MachineBasicBlock::iterator NewBound);
-
-  /// Changes the ending of region \p RegionIdx to \p NewBound. This also
-  /// updates the next region(s) in the same block when they share the same
-  /// old bound. Returns the index of the latest region whose bounds changed.
-  unsigned changeRegionEnd(unsigned RegionIdx,
-                           MachineBasicBlock::iterator NewBound);
-
   /// Common post-processing step after creating a new register \p RematRegIdx
-  /// at \p InsertPos based on register \p ModelRegIdx.
-  void postRematerialization(RegisterIdx ModelRegIdx, RegisterIdx RematRegIdx,
-                             MachineBasicBlock::iterator InsertPos);
+  /// based on register \p ModelRegIdx.
+  void postRematerialization(RegisterIdx ModelRegIdx, RegisterIdx RematRegIdx);
 
   /// Common pre-processing step before deleting a register \p DeleteRegIdx. The
   /// register must still have alive definitions.
@@ -583,13 +501,9 @@ private:
   void shrinkToUsesUnremat(Register Reg);
 
   /// During the analysis phase, creates a \ref Rematerializer::Reg object for
-  /// virtual register \p VirtRegIdx if it is rematerializable. \p MIRegion maps
-  /// all MIs to their parent region. Set bits in \p SeenRegs indicate virtual
-  /// register indices that have already been visited.
-  void
-  addRegIfRematerializable(unsigned VirtRegIdx,
-                           const DenseMap<MachineInstr *, unsigned> &MIRegion,
-                           BitVector &SeenRegs);
+  /// virtual register \p VirtRegIdx if it is rematerializable. Set bits in \p
+  /// SeenRegs indicate virtual register indices that have already been visited.
+  void addRegIfRematerializable(unsigned VirtRegIdx, BitVector &SeenRegs);
 
   /// Determines whether \p MI is considered rematerializable. This further
   /// restricts constraints imposed by the TII on rematerializable instructions,
@@ -635,14 +549,19 @@ private:
     RegisterIdx Idx;
     /// Original register.
     Register DefReg;
+    /// Original defining block.
+    MachineBasicBlock *DefMBB;
     /// Original definitions of the register. The underlying MIs no longer exist
     /// at rollback time, but may be referenced as re-creation positions for
     /// previously deleted registers.
     SmallVector<MachineInstr *, 1> Defs;
 
-    DeadReg(RegisterIdx Idx, const Rematerializer &Remater)
-        : Idx(Idx), DefReg(Remater.getReg(Idx).getDefReg()),
-          Defs(Remater.getReg(Idx).Defs) {}
+    DeadReg(RegisterIdx Idx, const Rematerializer &Remater) : Idx(Idx) {
+      const Rematerializer::Reg &RollbackReg = Remater.getReg(Idx);
+      DefReg = RollbackReg.getDefReg();
+      DefMBB = &RollbackReg.getDefMBB();
+      Defs = RollbackReg.Defs;
+    }
   };
 
   /// An insertion position in the MIR, either a MachineInstr* to insert before
