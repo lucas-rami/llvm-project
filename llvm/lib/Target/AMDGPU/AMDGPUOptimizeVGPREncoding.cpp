@@ -24,6 +24,7 @@
 
 #include "AMDGPUOptimizeVGPREncoding.h"
 #include "AMDGPU.h"
+#include "AMDGPUTargetMachine.h"
 #include "GCNSubtarget.h"
 #include "SIInstrInfo.h"
 #include "SIMachineFunctionInfo.h"
@@ -54,6 +55,13 @@
 using namespace llvm;
 
 #define DEBUG_TYPE "amdgpu-optimize-vgpr-encoding"
+
+static cl::opt<bool>
+    DisableOptimizeVGPREncoding("amdgpu-disable-optimize-vgpr-encoding", cl::Hidden,
+                                cl::init(false), cl::desc(""));
+
+static cl::opt<bool> ConservativeTargets("conservative-targets", cl::Hidden,
+                                         cl::init(false), cl::desc(""));
 
 namespace {
 
@@ -101,6 +109,10 @@ struct ModeInstr {
   }
 };
 
+struct ModeInstrState {
+  SmallBitVector Conflicts;
+};
+
 /// Summarizes MSB bits usage over a machine basic block.
 class MBBModeUsage {
 public:
@@ -112,8 +124,8 @@ public:
   /// once in an operand reading MSB bits are set in \p OptVirtRegs. Indices of
   /// those that cannot change MSB group throughout optimization are set in \p
   /// PinnedVirtRegs.
-  MBBModeUsage(const MachineBasicBlock &MBB, BitVector &OptVirtRegs,
-               BitVector &PinnedVirtRegs);
+  MBBModeUsage(const MachineBasicBlock &MBB, const VirtRegMap &VRM,
+               BitVector &OptVirtRegs, BitVector &PinnedVirtRegs);
 
   /// Returns the list of MODE-using instructions in the block.
   ArrayRef<ModeInstr> getInstructions() const { return Instructions; }
@@ -155,6 +167,8 @@ public:
 #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
   Printable print(const VirtRegMap &VRM) const;
 #endif
+
+  SmallVector<ModeInstrState> ModeSetReqs;
 
 private:
   /// List of all instructions in the machine basic block which have at least
@@ -222,6 +236,8 @@ public:
 
   /// Returns the register's current neighbors.
   const WeightedNeighbors &getNeighbors() const { return Neighbors; }
+  const WeightedNeighbors &getStartNeighbors() const { return StartNeighbors; }
+  void setStartNeighbors() { StartNeighbors = Neighbors; }
 
   /// Returns the list of coordinates corresponding to this register's
   /// occurrences.
@@ -239,6 +255,10 @@ public:
 
   /// Returns whether the register is pinned.
   bool isPinned() const { return IsPinned; }
+
+  bool doesSwitchIncreaseModeSets(MSBGroup TargetGroup) const {
+    return ModeSetSaves[TargetGroup] < ModeSetSaves[MSB];
+  }
 
   // addOccurrence and record* methods used by OptimizableRegs to initialize the
   // occurrences and neighborhood of all optimizable registers at the beginning.
@@ -286,7 +306,11 @@ public:
   /// Notifies the optimizable register that its assigned physical register has
   /// changed and that its new assignment belongs to MSB group \p NewGroup. It
   /// is illegal to change the MSB group of a pinned register.
-  void notifyPhysAssignmentChanged(MSBGroup NewGroup);
+  void notifyPhysAssignmentChanged(ArrayRef<MBBModeUsage> ModeUsage,
+                                   const VirtRegMap &VRM);
+
+  void updateModeSetSaves(ArrayRef<MBBModeUsage> ModeUsage,
+                          const VirtRegMap &VRM);
 
 #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
   Printable print(const VirtRegMap &VRM) const;
@@ -302,11 +326,11 @@ private:
   /// optimizable registers from the others (physical registers, pinned
   /// optimizable registers, and block boundaries). Reflects the register's
   /// current neighborhood.
-  std::array<unsigned, NumMSBGroups> Score, PinnedScore;
+  std::array<unsigned, NumMSBGroups> Score, PinnedScore, ModeSetSaves;
   /// Maps neighboring optimizable registers to the number of times they occur
   /// in the neighborhood of one of this register's occurrences. Neighbors can
   /// be added or removed at will after construction, impacting the score.
-  WeightedNeighbors Neighbors;
+  WeightedNeighbors StartNeighbors, Neighbors;
   /// Occurrences of this register in the function under consideration.
   /// Occurrences can be added after construction but cannot be removed.
   SmallVector<Coordinates> Occurrences;
@@ -317,6 +341,9 @@ private:
 /// Manages all optimizable virtual registers for a function.
 class OptimizableRegs {
 public:
+  ArrayRef<MBBModeUsage> ModeUsage;
+  const VirtRegMap &VRM;
+
   /// Creates an \ref OptReg for each virtual register whose index is set in \p
   /// OptVirtRegs, immediately pinning those whose index is set in \p
   /// PinnedVirtRegs. Then derives neighborhood of all optimizable registers
@@ -330,7 +357,18 @@ public:
     unsigned Idx = VirtRegToStorageIdx[Reg.virtRegIndex()];
     return Idx == NoIdx ? nullptr : &Storage[Idx];
   }
+  const OptReg *operator[](Register Reg) const {
+    if (Reg.isPhysical())
+      return nullptr;
+    unsigned Idx = VirtRegToStorageIdx[Reg.virtRegIndex()];
+    return Idx == NoIdx ? nullptr : &Storage[Idx];
+  }
+
   OptReg &operator[](unsigned VirtRegIdx) {
+    assert(OptVirtRegs.test(VirtRegIdx) && "invalid index");
+    return Storage[VirtRegToStorageIdx[VirtRegIdx]];
+  }
+  const OptReg &operator[](unsigned VirtRegIdx) const {
     assert(OptVirtRegs.test(VirtRegIdx) && "invalid index");
     return Storage[VirtRegToStorageIdx[VirtRegIdx]];
   }
@@ -343,8 +381,8 @@ public:
   /// Returns the number of virtual registers, as reported by the MRI.
   unsigned getNumVirtRegs() const { return OptVirtRegs.size(); }
 
-  using iterator = SmallVector<OptReg>::iterator;
-  using const_iterator = SmallVector<OptReg>::const_iterator;
+  using iterator = SmallVector<OptReg, 0>::iterator;
+  using const_iterator = SmallVector<OptReg, 0>::const_iterator;
   iterator begin() { return Storage.begin(); }
   iterator end() { return Storage.end(); }
   const_iterator begin() const { return Storage.begin(); }
@@ -605,7 +643,7 @@ public:
   }
 
   /// If \p Reg is a candidate, update its score and re-sort the heap.
-  void reorderIfExists(const OptReg &Reg);
+  void reorderIfExists(const OptReg &Reg, const OptimizableRegs &OptRegs);
 
   /// Returns whether the heap is empty.
   bool empty() const { return HeapToSlot.empty(); }
@@ -650,8 +688,10 @@ private:
 /// Handles re-assignment of virtual registers to physical registers.
 class VirtRegReMap {
 public:
+  const OptimizableRegs &OptRegs;
+
   VirtRegReMap(LiveRegMatrix &LRM, LiveIntervals &LIS,
-               const MachineFunction &MF, const VirtRegMap &VRM);
+               const OptimizableRegs &OptRegs, const MachineFunction &MF);
 
   /// Set bits in \p AntiHintUnits corresponding to register units for which \p
   /// VirtReg currently has an anti-hint. This depends on the current
@@ -748,8 +788,8 @@ static bool isLo256VGPRClass(const TargetRegisterClass *RC,
          Lo256RC == &AMDGPU::VS_64_Lo256RegClass;
 }
 
-MBBModeUsage::MBBModeUsage(const MachineBasicBlock &MBB, BitVector &OptVirtRegs,
-                           BitVector &PinnedVirtRegs)
+MBBModeUsage::MBBModeUsage(const MachineBasicBlock &MBB, const VirtRegMap &VRM,
+                           BitVector &OptVirtRegs, BitVector &PinnedVirtRegs)
     : MBB(MBB) {
 
   const MachineFunction &MF = *MBB.getParent();
@@ -863,6 +903,31 @@ MBBModeUsage::MBBModeUsage(const MachineBasicBlock &MBB, BitVector &OptVirtRegs,
       PinnedVirtRegs.set(VirtRegIdx);
     }
   }
+
+  /// FIXME: the loop below is most likely combinable with the loop above.
+
+  ModeSetReqs.resize(Instructions.size() + 1);
+  std::array<MSBGroup, NumOprdTypes> CurrentMSBs;
+  CurrentMSBs.fill(DefaultGroup);
+  for (const auto &[InstrIdx, MI] : enumerate(Instructions)) {
+    // Each bit answers the question: does *this* instruction require a
+    // MODE-set. There is no consideration of piggybacking here.
+    ModeSetReqs[InstrIdx].Conflicts.resize(NumOprdTypes);
+    for (const auto &[Oprd, Reg] : enumerate(MI.Oprds)) {
+      if (!Reg)
+        continue;
+      MSBGroup MSB = getVGPRGroup(Reg, VRM);
+      if (MSB == CurrentMSBs[Oprd])
+        continue;
+      CurrentMSBs[Oprd] = MSB;
+      ModeSetReqs[InstrIdx].Conflicts.set(Oprd);
+    }
+  }
+  SmallBitVector &ExitConflicts = ModeSetReqs[ModeSetReqs.size() - 1].Conflicts;
+  for (const auto &[Oprd, MSB] : enumerate(CurrentMSBs)) {
+    if (MSB != DefaultGroup)
+      ExitConflicts.set(Oprd);
+  }
 }
 
 template <bool UsePrev, bool SkipCurrent>
@@ -891,6 +956,7 @@ OptReg::OptReg(Register VirtReg, const VirtRegMap &VRM)
   assert(VirtReg.isVirtual() && "optimizable register should be virtual");
   PinnedScore.fill(0);
   Score.fill(0);
+  ModeSetSaves.fill(0);
 }
 
 SmallBitVector OptReg::getPinGroups() const {
@@ -954,7 +1020,9 @@ void OptReg::removePhysNeighborOccurrence(Register PhysReg,
   --PinnedScore[PhysGroup];
 }
 
-void OptReg::notifyPhysAssignmentChanged(MSBGroup NewGroup) {
+void OptReg::notifyPhysAssignmentChanged(ArrayRef<MBBModeUsage> ModeUsage,
+                                         const VirtRegMap &VRM) {
+  MSBGroup NewGroup = getVGPRGroup(VRM.getPhys(VirtReg), VRM);
   if (MSB == NewGroup)
     return;
   assert(!IsPinned && "pinned register cannot change MSB group");
@@ -965,13 +1033,59 @@ void OptReg::notifyPhysAssignmentChanged(MSBGroup NewGroup) {
     NeighborReg->Score[NewGroup] += NumOcc;
   }
   MSB = NewGroup;
+
+  for (auto [NeighborReg, _] : StartNeighbors)
+    NeighborReg->updateModeSetSaves(ModeUsage, VRM);
+}
+
+void OptReg::updateModeSetSaves(ArrayRef<MBBModeUsage> ModeUsage,
+                                const VirtRegMap &VRM) {
+  ModeSetSaves.fill(0);
+  DenseSet<std::pair<unsigned, unsigned>> Seen;
+  for (const OptReg::Coordinates &Pos : getOccurrences()) {
+    const MBBModeUsage &MBB = ModeUsage[Pos.MBBIdx];
+    const ModeInstr &MI = MBB.getInstruction(Pos.InstrIdx);
+
+    /// FIXME: This doesn't consider piggybacking, should it?
+    auto CheckAround = [&](unsigned InstrIdx, bool Before) {
+      MSBGroup GoodTarget = NumMSBGroups;
+      for (const auto &[Oprd, MIReg] : enumerate(MI.Oprds)) {
+        // Determine the adjacent MSB group for this operand.
+        unsigned AdjIdx = Before ? MI.Prev[Oprd] : MI.Next[Oprd];
+        MSBGroup AdjMSB =
+            AdjIdx == ModeInstr::NoIdx
+                ? DefaultGroup
+                : getVGPRGroup(MBB.getInstruction(AdjIdx).Oprds[Oprd], VRM);
+
+        if (MIReg != VirtReg) {
+          if (AdjMSB != getVGPRGroup(MIReg, VRM))
+            return; // Not this register, can't do anything about this conflict.
+          continue;
+        }
+        if (GoodTarget != NumMSBGroups && GoodTarget != AdjMSB)
+          return; // Different groups on different operands, can't resolve.
+        GoodTarget = AdjMSB;
+      }
+      assert(GoodTarget != NumMSBGroups && "register has no occurence");
+
+      // Switching to this target would remove one MODE-setting instruction from
+      // a situation where there is one around all MODE-using instructions.
+      ++ModeSetSaves[GoodTarget];
+    };
+
+    if (Seen.insert({Pos.MBBIdx, Pos.InstrIdx}).second)
+      CheckAround(Pos.InstrIdx, /*Before=*/true);
+    if (Seen.insert({Pos.MBBIdx, Pos.InstrIdx + 1}).second)
+      CheckAround(Pos.InstrIdx + 1, /*Before=*/false);
+  }
 }
 
 OptimizableRegs::OptimizableRegs(const BitVector &OptVirtRegs,
                                  const BitVector &PinnedVirtRegs,
                                  ArrayRef<MBBModeUsage> ModeUsage,
                                  const VirtRegMap &VRM)
-    : OptVirtRegs(OptVirtRegs), VirtRegToStorageIdx(OptVirtRegs.size(), NoIdx) {
+    : ModeUsage(ModeUsage), VRM(VRM), OptVirtRegs(OptVirtRegs),
+      VirtRegToStorageIdx(OptVirtRegs.size(), NoIdx) {
   assert(OptVirtRegs.size() == PinnedVirtRegs.size() &&
          "inconsistent bitvector sizes");
 
@@ -1043,6 +1157,11 @@ OptimizableRegs::OptimizableRegs(const BitVector &OptVirtRegs,
         PreviousOptReg->recordBlockBoundaryPin();
       }
     }
+  }
+
+  for (OptReg &Reg : Storage) {
+    Reg.setStartNeighbors();
+    Reg.updateModeSetSaves(ModeUsage, VRM);
   }
 }
 
@@ -1407,6 +1526,15 @@ void OptRegCandidate::recomputeTargets() {
   if (Targets.none())
     return;
 
+  if (ConservativeTargets) {
+    SmallBitVector Clear(Targets.size());
+    for (MSBGroup TargetGroup : Targets.set_bits()) {
+      if (Reg.doesSwitchIncreaseModeSets(TargetGroup))
+        Clear.set(TargetGroup);
+    }
+    Targets &= ~Clear;
+  }
+
   // We want to favor registers which would benefit from being re-assigned to
   // the single MSB group in which they have pinned neighbors (if there is
   // one), as this is likely to resolve conflicts in the future without having
@@ -1435,7 +1563,8 @@ MaxHeap::MaxHeap(OptimizableRegs &OptRegs) {
   }
 }
 
-void MaxHeap::reorderIfExists(const OptReg &Reg) {
+void MaxHeap::reorderIfExists(const OptReg &Reg,
+                              const OptimizableRegs &OptRegs) {
   auto Cand = OptRegToSlotIdx.find(&Reg);
   if (Cand == OptRegToSlotIdx.end())
     return;
@@ -1499,8 +1628,9 @@ static unsigned getNumLanes(const TargetRegisterClass &RC) {
 }
 
 VirtRegReMap::VirtRegReMap(LiveRegMatrix &LRM, LiveIntervals &LIS,
-                           const MachineFunction &MF, const VirtRegMap &VRM)
-    : LRM(LRM), LIS(LIS), VRM(VRM),
+                           const OptimizableRegs &OptRegs,
+                           const MachineFunction &MF)
+    : OptRegs(OptRegs), LRM(LRM), LIS(LIS), VRM(OptRegs.VRM),
       TRI(*static_cast<const SIRegisterInfo *>(&VRM.getTargetRegInfo())) {
   RCI.runOnMachineFunction(MF);
 
@@ -1598,7 +1728,7 @@ bool VirtRegReMap::tryReAssign(OptReg &Reg,
     if (!UnassignOriginalReg)
       LRM.unassign(LI);
     LRM.assign(LI, CandPhysReg);
-    Reg.notifyPhysAssignmentChanged(getVGPRGroup(CandPhysReg, VRM));
+    Reg.notifyPhysAssignmentChanged(OptRegs.ModeUsage, OptRegs.VRM);
     return true;
   }
 
@@ -1621,7 +1751,7 @@ bool VirtRegReMap::regCrossesGroupBoundary(
 
 bool AMDGPUOptimizeVGPREncoding::run(MachineFunction &MF) {
   const GCNSubtarget &ST = MF.getSubtarget<GCNSubtarget>();
-  if (!ST.hasVGPRMSBs())
+  if (DisableOptimizeVGPREncoding || !ST.hasVGPRMSBs())
     return false;
 
   LLVM_DEBUG(dbgs() << "*** AMDGPUOptimizeVGPREncoding on " << MF.getName()
@@ -1634,7 +1764,7 @@ bool AMDGPUOptimizeVGPREncoding::run(MachineFunction &MF) {
   SmallVector<MBBModeUsage> ModeUsage;
   ModeUsage.reserve(MF.getNumBlockIDs());
   for (const MachineBasicBlock &MBB : MF)
-    ModeUsage.emplace_back(MBB, OptVirtRegs, Pinned);
+    ModeUsage.emplace_back(MBB, VRM, OptVirtRegs, Pinned);
   LLVM_DEBUG({
     dbgs() << "* Per-block MODE-usage:\n";
     for (const MBBModeUsage &MBB : ModeUsage) {
@@ -1644,7 +1774,7 @@ bool AMDGPUOptimizeVGPREncoding::run(MachineFunction &MF) {
 
   OptimizableRegs OptRegs(OptVirtRegs, Pinned, ModeUsage, VRM);
   ModeSetOptimizer Optimizer(OptRegs, ModeUsage, VRM);
-  VirtRegReMap VRRM(LRM, LIS, MF, VRM);
+  VirtRegReMap VRRM(LRM, LIS, OptRegs, MF);
 
   bool Changed = false;
   do {
@@ -1704,7 +1834,7 @@ bool AMDGPUOptimizeVGPREncoding::run(MachineFunction &MF) {
       // Optimizable registers whose score changed need to be re-ordered within
       // the max-heap.
       for (unsigned VirtRegIdx : ScoreChanged.set_bits())
-        AllCandidates.reorderIfExists(OptRegs[VirtRegIdx]);
+        AllCandidates.reorderIfExists(OptRegs[VirtRegIdx], OptRegs);
     }
     Changed |= (Epoch != OptRegCandidate::StartEpoch + 1);
   } while (Optimizer.resolveConflictsAndPinRegs());
@@ -1948,7 +2078,6 @@ bool AMDGPUOptimizeVGPREncodingLegacy::runOnMachineFunction(
 PreservedAnalyses
 AMDGPUOptimizeVGPREncodingPass::run(MachineFunction &MF,
                                     MachineFunctionAnalysisManager &MFAM) {
-
   VirtRegMap &VRM = MFAM.getResult<VirtRegMapAnalysis>(MF);
   LiveIntervals &LIS = MFAM.getResult<LiveIntervalsAnalysis>(MF);
   LiveRegMatrix &LRM = MFAM.getResult<LiveRegMatrixAnalysis>(MF);
