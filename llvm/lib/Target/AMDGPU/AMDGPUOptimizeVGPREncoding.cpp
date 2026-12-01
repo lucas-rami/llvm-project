@@ -569,6 +569,9 @@ public:
   int Benefit;
 
   bool FailedReassign;
+  /// Last epoch at which a re-assignment took place and during which the
+  /// candidate was evaluated.
+  unsigned Epoch = StartingEpoch;
 
   /// Creates the candidate for \p Reg.
   OptRegCandidate(OptReg &Reg, unsigned CandIdx)
@@ -580,6 +583,9 @@ public:
   /// Re-computes the candidate's target groups and potential benefit.
   void recomputeTargets();
 
+  /// 0 is an undesirable physical register, anything above that is beneficial.
+  unsigned scorePhysReg(MCRegister PhysReg, const VirtRegMap &VRM) const;
+
   bool shouldRetry(ArrayRef<std::pair<const OptReg *, MCRegister>> Changes,
                    const VirtRegMap &VRM) const;
 
@@ -588,18 +594,13 @@ public:
   /// of all optimizable registers.
   bool isProfitable() const { return !FailedReassign && Targets.any(); }
 
-  unsigned &getEpoch(MSBGroup Group) { return LastTryEpoch; }
+  unsigned &getEpoch() { return Epoch; }
 
   bool operator<(const OptRegCandidate &Other) const;
 
 #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
   Printable print(const VirtRegMap &VRM) const;
 #endif
-
-private:
-  /// Last epoch at which a re-assignment took place and during which the
-  /// candidate was evaluated.
-  unsigned LastTryEpoch = StartingEpoch;
 };
 
 /// A minimal binary max-heap for \ref OptRegCandidate. All tree elements are
@@ -703,9 +704,8 @@ public:
   }
 
   /// Attempts to re-assign virtual register \p Reg to an available physical
-  /// register in MSB group \p Group. Returns whether any re-assignment took
-  /// place.
-  bool tryReAssign(OptReg &Reg, MSBGroup TargetGroup, unsigned &Epoch);
+  /// register. Returns whether any re-assignment took place.
+  bool tryReAssign(OptRegCandidate &Cand);
 
   /// Determines whether register \p PhysReg in class \p RC crosses an MSB group
   /// boundary.
@@ -739,12 +739,11 @@ private:
   /// occupancy.
   unsigned VGPRBudget;
 
-  bool tryReAssign(OptReg &Reg, MSBGroup TargetGroup,
-                   ArrayRef<MCPhysReg> TryRegs, unsigned &Epoch);
+  bool tryReAssign(OptRegCandidate &Cand, ArrayRef<MCPhysReg> TryRegs);
 
   void reassign(OptReg &Reg, MCRegister CurrentPhysReg, MCRegister NewPhysReg);
 
-  void collectFreedPhysRegs(const OptReg &Reg, unsigned FromEpoch,
+  void collectFreedPhysRegs(const OptRegCandidate &Reg,
                             SmallDenseSet<MCRegister, 4> &FreedRegs) const;
 
   unsigned getCurrentEpoch(const OptReg &Reg) const;
@@ -1468,6 +1467,13 @@ void OptRegCandidate::recomputeTargets() {
   }
 }
 
+unsigned OptRegCandidate::scorePhysReg(MCRegister PhysReg,
+                                       const VirtRegMap &VRM) const {
+  if (Targets.test(getVGPRGroup(PhysReg, VRM)))
+    return 1;
+  return 0;
+}
+
 bool OptRegCandidate::shouldRetry(
     ArrayRef<std::pair<const OptReg *, MCRegister>> Changes,
     const VirtRegMap &VRM) const {
@@ -1626,24 +1632,20 @@ void VirtRegReMap::getAntiHintRegUnits(Register VirtReg,
   }
 }
 
-bool VirtRegReMap::tryReAssign(OptReg &Reg, MSBGroup TargetGroup,
-                               unsigned &Epoch) {
-  const unsigned OriginalGroup = Reg.getMSB();
-  assert(TargetGroup != OriginalGroup && "target group is current MSB group");
-  Register VirtReg = Reg.getVirt();
+bool VirtRegReMap::tryReAssign(OptRegCandidate &Cand) {
+  Register VirtReg = Cand.Reg.getVirt();
 
   const MachineRegisterInfo &MRI = VRM.getRegInfo();
   const TargetRegisterClass *RegRC = MRI.getRegClass(VirtReg);
 
-  // First re-assignment attempt, try all physical registers in the target
-  // group.
-  if (Epoch == 0)
-    return tryReAssign(Reg, TargetGroup, RCI.getOrder(RegRC), Epoch);
+  // First re-assignment attempt, try all physical registers.
+  if (Cand.Epoch == StartingEpoch)
+    return tryReAssign(Cand, RCI.getOrder(RegRC));
 
   // Collect physical registers that were freed since the last time the
   // re-assignment failed.
   SmallDenseSet<MCRegister, 4> FreedRegs;
-  collectFreedPhysRegs(Reg, Epoch, FreedRegs);
+  collectFreedPhysRegs(Cand, FreedRegs);
 
   // Determine the set of registers from the class we want to re-assign to that
   // may now be available.
@@ -1669,12 +1671,12 @@ bool VirtRegReMap::tryReAssign(OptReg &Reg, MSBGroup TargetGroup,
     }
   }
 
-  return tryReAssign(Reg, TargetGroup, TryRegs.getArrayRef(), Epoch);
+  return tryReAssign(Cand, TryRegs.getArrayRef());
 }
 
-bool VirtRegReMap::tryReAssign(OptReg &Reg, MSBGroup TargetGroup,
-                               ArrayRef<MCPhysReg> TryRegs, unsigned &Epoch) {
-  Register VirtReg = Reg.getVirt();
+bool VirtRegReMap::tryReAssign(OptRegCandidate &Cand,
+                               ArrayRef<MCPhysReg> TryRegs) {
+  Register VirtReg = Cand.Reg.getVirt();
   const LiveInterval &LI = LIS.getInterval(VirtReg);
   const MachineRegisterInfo &MRI = VRM.getRegInfo();
   const TargetRegisterClass *RC = MRI.getRegClass(VirtReg);
@@ -1687,17 +1689,15 @@ bool VirtRegReMap::tryReAssign(OptReg &Reg, MSBGroup TargetGroup,
   // unassigning/re-assigning the same physical register in most failed
   // re-assignments.
   MCRegister CurrentPhysReg = VRM.getPhys(VirtReg);
-  const bool UnassignOriginalReg =
-      regCrossesGroupBoundary(CurrentPhysReg, *RC) &&
-      TargetGroup == Reg.getMSB();
-  if (UnassignOriginalReg)
-    LRM.unassign(LI);
+  LRM.unassign(LI);
 
   // Do not re-assign to a physical register that an anti-hinted virtual
   // register is currently assigned to.
   BitVector AntiHintUnits;
   getAntiHintRegUnits(VirtReg, AntiHintUnits);
 
+  unsigned BestScore = 0;
+  MCPhysReg BestCand = 0;
   for (MCPhysReg CandPhysReg : TryRegs) {
     // The candidate must be in the current occupancy's VGPR budget.
     if (TRI.getHWRegIndex(CandPhysReg) + NumLanes > VGPRBudget)
@@ -1705,22 +1705,26 @@ bool VirtRegReMap::tryReAssign(OptReg &Reg, MSBGroup TargetGroup,
 
     // The candidate must be in the target group, not anti-hinted, and available
     // over the register's live interval.
-    MSBGroup CandGroup = getVGPRGroup(CandPhysReg, VRM);
-    if (CandGroup != TargetGroup || overlapsUnusedCSR(CandPhysReg) ||
+    unsigned CandScore = Cand.scorePhysReg(CandPhysReg, VRM);
+    if (CandScore <= BestScore || overlapsUnusedCSR(CandPhysReg) ||
         isAntiHinted(CandPhysReg, AntiHintUnits) ||
         LRM.checkInterference(LI, CandPhysReg) != LiveRegMatrix::IK_Free)
       continue;
 
-    reassign(Reg, CurrentPhysReg, CandPhysReg);
+    BestScore = CandScore;
+    BestCand = CandPhysReg;
+  }
+
+  if (BestCand) {
+    reassign(Cand.Reg, CurrentPhysReg, BestCand);
     return true;
   }
 
   // We failed to find a register.
-  if (UnassignOriginalReg)
-    LRM.assign(LI, CurrentPhysReg);
+  LRM.assign(LI, CurrentPhysReg);
 
   // Failed re-assignment. Remember at which epoch this failed.
-  Epoch = getCurrentEpoch(Reg) + 1;
+  Cand.Epoch = getCurrentEpoch(Cand.Reg) + 1;
   return false;
 }
 
@@ -1749,21 +1753,21 @@ void VirtRegReMap::reassign(OptReg &Reg, MCRegister CurrentPhysReg,
 }
 
 void VirtRegReMap::collectFreedPhysRegs(
-    const OptReg &Reg, unsigned FromEpoch,
+    const OptRegCandidate &Cand,
     SmallDenseSet<MCRegister, 4> &FreedRegs) const {
-  assert(FromEpoch > 0 && "does not work with epoch 0");
+  assert(Cand.Epoch > StartingEpoch && "does not work with starting epoch");
 
-  std::optional<unsigned> MBBIdx = Reg.getMBBIdx();
+  std::optional<unsigned> MBBIdx = Cand.Reg.getMBBIdx();
   if (MBBIdx) {
     ArrayRef<MCRegister> PhysRegs = Reassigns[*MBBIdx];
-    if (FromEpoch <= PhysRegs.size())
-      FreedRegs.insert_range(PhysRegs.drop_front(FromEpoch - 1));
+    if (Cand.Epoch <= PhysRegs.size())
+      FreedRegs.insert_range(PhysRegs.drop_front(Cand.Epoch - 1));
     return;
   }
 
   for (ArrayRef<MCRegister> BlockReassigns : Reassigns) {
-    if (FromEpoch <= BlockReassigns.size())
-      FreedRegs.insert_range(BlockReassigns.drop_front(FromEpoch - 1));
+    if (Cand.Epoch <= BlockReassigns.size())
+      FreedRegs.insert_range(BlockReassigns.drop_front(Cand.Epoch - 1));
   }
   return;
 }
@@ -1847,7 +1851,7 @@ bool AMDGPUOptimizeVGPREncoding::run(MachineFunction &MF) {
     // registers (itself only decreasing after initialization).
     while (OptRegCandidate *Candidate = CandidateHeap.getMostProfitable()) {
       OptReg &Reg = Candidate->Reg;
-      MCPhysReg PhysReg = VRM.getPhys(Reg.getVirt());
+      MCRegister PhysReg = VRM.getPhys(Reg.getVirt());
       SmallVector<std::pair<const OptReg *, MCRegister>, 1> Changes;
       LLVM_DEBUG({
         dbgs() << "  Attempting re-assignment of " << Candidate->print(VRM)
@@ -1858,18 +1862,13 @@ bool AMDGPUOptimizeVGPREncoding::run(MachineFunction &MF) {
 
       // Attempts re-assignment to a target MSB group.
       ScoreChanged.reset();
-      for (MSBGroup TargetGroup : Candidate->Targets.set_bits()) {
-        unsigned &Epoch = Candidate->getEpoch(TargetGroup);
-        if (VRRM.tryReAssign(Reg, TargetGroup, Epoch)) {
-          LLVM_DEBUG(dbgs()
-                     << "  | SUCCESS: Assigned to free physical register "
-                     << printReg(VRM.getPhys(Reg.getVirt()),
-                                 ST.getRegisterInfo(), 0, &MF.getRegInfo())
-                     << '\n');
-          Optimizer.regChangedGroup(Reg, ScoreChanged);
-          Changes.push_back({&Reg, PhysReg});
-          break;
-        }
+      if (VRRM.tryReAssign(*Candidate)) {
+        LLVM_DEBUG(dbgs() << "  | SUCCESS: Assigned to free physical register "
+                          << printReg(VRM.getPhys(Reg.getVirt()),
+                                      ST.getRegisterInfo(), 0, &MF.getRegInfo())
+                          << '\n');
+        Optimizer.regChangedGroup(Reg, ScoreChanged);
+        Changes.push_back({&Reg, PhysReg});
       }
 
       if (ScoreChanged.none()) {
