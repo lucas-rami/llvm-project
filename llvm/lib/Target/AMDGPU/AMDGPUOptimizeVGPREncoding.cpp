@@ -540,33 +540,21 @@ private:
 /// MSB groups.
 class OptRegCandidate {
 public:
-  enum class PinState {
-    /// Single pin in non-target group.
-    PinInBadGroup = 0,
-    /// No pins.
-    NoPin = 1,
-    /// Single pin in target group.
-    TargetIsPin = 2
-  };
-
   /// The optimizable register.
   OptReg &Reg;
 
   unsigned CandIdx;
 
-  /// Set bits indicate MSB groups with the highest score and more desirable
-  /// than the current one the register is in i.e., target groups. No targets
-  /// mean the register is in the best group already.
+  /// The maximum estimated benefit in re-assigning the register. Higher is
+  /// better. Only relevant when the candidate has at least one target.
+  unsigned MaxBenefit;
+
+  /// TODO
   SmallBitVector Targets;
-
-  /// State of pinned neighbors around the register. Only relevant when the
-  /// candidate has at least one target.
-  PinState NeighboringPins;
-
-  /// The overall estimated benefit in re-assigning the register to one of the
-  /// target groups. Higher is better. A negative benefit is still desirable.
-  /// Only relevant when the candidate has at least one target.
-  int Benefit;
+  /// TODO
+  SmallBitVector PinGroups;
+  /// Cache to avoid recomputing on each physical register candidate.
+  unsigned TotalScore;
 
   bool FailedReassign;
   /// Last epoch at which a re-assignment took place and during which the
@@ -575,13 +563,16 @@ public:
 
   /// Creates the candidate for \p Reg.
   OptRegCandidate(OptReg &Reg, unsigned CandIdx)
-      : Reg(Reg), CandIdx(CandIdx), Targets(NumMSBGroups) {
+      : Reg(Reg), CandIdx(CandIdx), Targets(NumMSBGroups),
+        PinGroups(NumMSBGroups) {
     assert(!Reg.isPinned() && "register cannot be pinned initially");
-    recomputeTargets();
+    recomputeMaxBenefit();
   }
 
+  unsigned getBenefit(MSBGroup Group) const;
+
   /// Re-computes the candidate's target groups and potential benefit.
-  void recomputeTargets();
+  void recomputeMaxBenefit();
 
   /// 0 is an undesirable physical register, anything above that is beneficial.
   unsigned scorePhysReg(MCRegister PhysReg, const VirtRegMap &VRM) const;
@@ -592,13 +583,14 @@ public:
   /// Whether the candidate has a possible profitable re-assignment to any MSB
   /// group i.e., a re-assigment that will strictly increase the combined score
   /// of all optimizable registers.
-  bool isProfitable() const { return !FailedReassign && Targets.any(); }
+  bool isProfitable() const { return !FailedReassign && MaxBenefit != 0; }
 
   unsigned &getEpoch() { return Epoch; }
 
   bool operator<(const OptRegCandidate &Other) const;
 
 #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
+  Printable printTarget(const Target &Tgt) const;
   Printable print(const VirtRegMap &VRM) const;
 #endif
 };
@@ -1389,32 +1381,19 @@ bool OptRegCandidate::operator<(const OptRegCandidate &Other) const {
   if (!isProfitable())
     return true;
 
-  // Bigger pin-state wins. This generally favors MSB group changes toward
-  // groups with bigger number of pinned neighbors in.
-  if (NeighboringPins != Other.NeighboringPins)
-    return NeighboringPins < Other.NeighboringPins;
-
-  // Higher benefit wins.
-  if (Benefit != Other.Benefit)
-    return Benefit < Other.Benefit;
+  // Higher potential benefit wins.
+  if (MaxBenefit != Other.MaxBenefit)
+    return MaxBenefit < Other.MaxBenefit;
 
   // Break ties with unique virtual register index.
   return Reg.getVirtIndex() < Other.Reg.getVirtIndex();
 }
 
-void OptRegCandidate::recomputeTargets() {
-  FailedReassign = false;
-  Targets.reset();
-  if (Reg.isPinned())
-    return;
-
-  SmallBitVector PinGroups = Reg.getPinGroups();
-  if (PinGroups.count() > 1) {
-    // Registers with unresolved conflicts should not be re-assigned until we
-    // have resolved them.
-    return;
-  }
+unsigned OptRegCandidate::getBenefit(MSBGroup Group) const {
   const unsigned CurrentScore = Reg.getCurrentGroupScore();
+  const unsigned GroupScore = Reg.getGroupScore(Group);
+  if (!Targets.test(Group))
+    return 0;
 
   // The overall benefit of moving MSB group reflects the distribution of scores
   // over all MSB groups. We want to favor registers with highly unbalanced
@@ -1422,56 +1401,65 @@ void OptRegCandidate::recomputeTargets() {
   // assigned to a single MSB group. On the contrary, registers whose
   // neighborhood is roughly evenly split between all MSB groups are not that
   // profitable to re-assign, even if an MSB group with a higher score than the
-  // current one the register is in exists.
-  Benefit = CurrentScore;
-  unsigned MaxGroupScore = CurrentScore;
-  for (MSBGroup Group : seq(NumMSBGroups)) {
-    if (Group == Reg.getMSB())
-      continue;
-    const unsigned GroupScore = Reg.getGroupScore(Group);
-    if (GroupScore > MaxGroupScore) {
-      // The current best groups' score was counted positively once before, but
-      // we now want to count it negatively.
-      Benefit -= MaxGroupScore * 2;
-      // The new highest group score is counted positively.
-      Benefit += GroupScore;
-      // This group becomes the only target.
-      Targets.reset();
-      Targets.set(Group);
-      MaxGroupScore = GroupScore;
-      continue;
-    }
-    // GroupScore <= MaxGroupScore
-
-    Benefit -= GroupScore;
-    // This group is a good target only when it has the highest score we have
-    // seen so far and that score is above the current group's score.
-    if (GroupScore != CurrentScore && GroupScore == MaxGroupScore)
-      Targets.set(Group);
-  }
-  assert(!Targets.test(Reg.getMSB()) && "current group cannot be target");
-  if (Targets.none())
-    return;
+  // current one the register is in exists. This lands the number between 0
+  // (identical scores, just more pins in the group) and 100 (all neighbors in
+  // the group).
+  unsigned MoveScoreDiff = (GroupScore - CurrentScore) * 100 / TotalScore;
 
   // We want to favor registers which would benefit from being re-assigned to
   // the single MSB group in which they have pinned neighbors (if there is
-  // one), as this is likely to resolve conflicts in the future without having
+  // one), as this is more likely to resolve future conflicts without having
   // to place MODE-setting instructions.
-  if (PinGroups.none()) {
-    NeighboringPins = PinState::NoPin;
-  } else {
-    const MSBGroup SinglePin = PinGroups.find_first();
-    NeighboringPins = (SinglePin == Reg.getMSB() || !Targets.test(SinglePin))
-                          ? PinState::PinInBadGroup
-                          : PinState::TargetIsPin;
+  if (PinGroups.none())
+    return MoveScoreDiff;
+
+  const MSBGroup SinglePin = PinGroups.find_first();
+  if (SinglePin == Group)
+    return MoveScoreDiff * 2;
+  return MoveScoreDiff / 2;
+}
+
+void OptRegCandidate::recomputeMaxBenefit() {
+  FailedReassign = false;
+  MaxBenefit = 0;
+  TotalScore = 0;
+  Targets.reset();
+  PinGroups.reset();
+
+  if (Reg.isPinned())
+    return;
+
+  /// FIXME: remove? If so change pin check in `getBenefit`
+  PinGroups = Reg.getPinGroups();
+  if (PinGroups.count() > 1) {
+    // Registers with unresolved conflicts should not be re-assigned until we
+    // have resolved them.
+    return;
   }
+
+  for (MSBGroup Group : seq(NumMSBGroups))
+    TotalScore += Reg.getGroupScore(Group);
+
+  const unsigned CurrentScore = Reg.getCurrentGroupScore();
+  const unsigned CurrentPinScore = Reg.getGroupPinnedScore(Reg.getMSB());
+  for (MSBGroup Group : seq(NumMSBGroups)) {
+    unsigned GroupScore = Reg.getGroupScore(Group);
+    if (Group == Reg.getMSB())
+      continue;
+    if (CurrentScore > GroupScore ||
+        (CurrentScore == GroupScore &&
+         CurrentPinScore > Reg.getGroupPinnedScore(Group)))
+      continue;
+    Targets.set(Group);
+  }
+
+  for (MSBGroup Group : Targets.set_bits())
+    MaxBenefit = std::max(MaxBenefit, getBenefit(Group));
 }
 
 unsigned OptRegCandidate::scorePhysReg(MCRegister PhysReg,
                                        const VirtRegMap &VRM) const {
-  if (Targets.test(getVGPRGroup(PhysReg, VRM)))
-    return 1;
-  return 0;
+  return getBenefit(getVGPRGroup(PhysReg, VRM));
 }
 
 bool OptRegCandidate::shouldRetry(
@@ -1516,7 +1504,7 @@ void MaxHeap::reorderIfExists(const OptReg &Reg) {
   if (Cand == OptRegToSlotIdx.end())
     return;
   Slot &S = Slots[Cand->second];
-  S.Cand.recomputeTargets();
+  S.Cand.recomputeMaxBenefit();
 
   // Re-order the tree around the updated slot.
   if (!siftUp(S.HeapIdx))
@@ -1699,6 +1687,10 @@ bool VirtRegReMap::tryReAssign(OptRegCandidate &Cand,
   unsigned BestScore = 0;
   MCPhysReg BestCand = 0;
   for (MCPhysReg CandPhysReg : TryRegs) {
+    // Do not reassign to the same register.
+    if (CandPhysReg == CurrentPhysReg)
+      continue;
+
     // The candidate must be in the current occupancy's VGPR budget.
     if (TRI.getHWRegIndex(CandPhysReg) + NumLanes > VGPRBudget)
       continue;
@@ -2023,19 +2015,7 @@ Printable OptRegCandidate::print(const VirtRegMap &VRM) const {
       OS << " / ";
     }
     PrintMoveScore(Targets.find_last());
-    OS << " with benefit " << Benefit << " (";
-    switch (NeighboringPins) {
-    case PinState::PinInBadGroup:
-      OS << "bad pin";
-      break;
-    case PinState::NoPin:
-      OS << "no pin";
-      break;
-    case PinState::TargetIsPin:
-      OS << "move to pin";
-      break;
-    }
-    OS << ')';
+    OS << " with maximum benefit " << MaxBenefit;
   });
 }
 
@@ -2050,20 +2030,18 @@ Printable MaxHeap::print(const VirtRegMap &VRM,
     };
 
     auto PrintRegs = [&](ArrayRef<const OptRegCandidate *> Cands) -> void {
-      using PinState = OptRegCandidate::PinState;
-      // Group candidates per pin state.
-      SmallDenseMap<PinState, SmallVector<const OptRegCandidate *>, 4>
-          CandsPerPinState;
-      SmallVector<const OptRegCandidate *> NoTargets;
+      SmallVector<const OptRegCandidate *> Candidates, NoTargets;
       for (const OptRegCandidate *Cand : Cands) {
         if (Cand->Targets.any())
-          CandsPerPinState[Cand->NeighboringPins].push_back(Cand);
+          Candidates.push_back(Cand);
         else
           NoTargets.push_back(Cand);
       }
-      PrintRegsList(CandsPerPinState[PinState::TargetIsPin], "Good pin");
-      PrintRegsList(CandsPerPinState[PinState::NoPin], "No pin");
-      PrintRegsList(CandsPerPinState[PinState::PinInBadGroup], "Bad pin");
+      sort(Candidates,
+           [](const OptRegCandidate *LHS, const OptRegCandidate *RHS) {
+             return LHS->MaxBenefit < RHS->MaxBenefit;
+           });
+      PrintRegsList(Candidates, "Candidates (most beneficial first)");
       PrintRegsList(NoTargets, "No target");
     };
 
