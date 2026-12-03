@@ -48,6 +48,7 @@
 #include "llvm/MC/MCRegister.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstring>
 #include <functional>
@@ -76,6 +77,10 @@ static constexpr unsigned GroupSize = 1 << GroupSizeLog2;
 /// in [0, NumOprdTypes).
 using OprdType = unsigned;
 static constexpr unsigned NumOprdTypes = 4;
+
+using RegBank = unsigned;
+static constexpr unsigned NumBanksLog2 = 3;
+static constexpr unsigned NumBanks = 1 << NumBanksLog2;
 
 static constexpr unsigned StartingEpoch = 0;
 
@@ -258,6 +263,25 @@ public:
   /// Returns whether the register is pinned.
   bool isPinned() const { return IsPinned; }
 
+  unsigned getNumRegUnits() const { return Banks.count(); }
+
+  unsigned getFirstBank() const { return Banks.find_first(); }
+
+  const SmallBitVector &getBanks() const { return Banks; }
+
+  ArrayRef<unsigned> getBankConflicts() const { return BankConflicts; }
+
+  unsigned getNumBankConflicts(RegBank FirstBank) const {
+    unsigned NumConflicts = 0;
+    for (RegBank _ : seq(NumBanks))
+      NumConflicts += BankConflicts[FirstBank++ % NumBanks];
+    return NumConflicts;
+  }
+
+  unsigned getCurrentNumBankConflicts() const {
+    return getNumBankConflicts(getFirstBank());
+  }
+
   // addOccurrence and record* methods used by OptimizableRegs to initialize the
   // occurrences and neighborhood of all optimizable registers at the beginning.
 
@@ -270,8 +294,13 @@ public:
   /// Records an occurrence of \p NeighborReg as a neighbor.
   void recordNeighborOccurrence(OptReg &NeighborReg);
 
+  void recordBankNeighborOccurrence(OptReg &NeighborReg);
+
   /// Records an occurrence of physical register \p PhysReg as a neighbor.
   void recordPhysNeighborOccurrence(Register PhysReg, const VirtRegMap &VRM);
+
+  void recordBankPhysNeighborOccurrence(Register PhysReg,
+                                        const VirtRegMap &VRM);
 
   /// Records an occurrence of this register at a block boundary. This adds a
   /// "pinned occurrence" of the default MSB group in which all MBBs start and
@@ -304,7 +333,7 @@ public:
   /// Notifies the optimizable register that its assigned physical register has
   /// changed and that its new assignment belongs to MSB group \p NewGroup. It
   /// is illegal to change the MSB group of a pinned register.
-  void notifyPhysAssignmentChanged(MSBGroup NewGroup);
+  void notifyPhysAssignmentChanged(const VirtRegMap &VRM);
 
 #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
   Printable print(const VirtRegMap &VRM) const;
@@ -315,16 +344,18 @@ private:
   Register VirtReg;
   /// MSB group of the virtual register's current physical register assignment.
   MSBGroup MSB;
+  SmallBitVector Banks;
   /// Per-MSB group score, counting the number of occurrences of neighbor
   /// registers in each group, separated between occurrences of unpinned
   /// optimizable registers from the others (physical registers, pinned
   /// optimizable registers, and block boundaries). Reflects the register's
   /// current neighborhood.
   std::array<unsigned, NumMSBGroups> Score, PinnedScore;
+  std::array<unsigned, NumBanks> BankConflicts;
   /// Maps neighboring optimizable registers to the number of times they occur
   /// in the neighborhood of one of this register's occurrences. Neighbors can
   /// be added or removed at will after construction, impacting the score.
-  WeightedNeighbors Neighbors;
+  WeightedNeighbors Neighbors, BankNeighbors;
   /// Occurrences of this register in the function under consideration.
   /// Occurrences can be added after construction but cannot be removed.
   SmallVector<Coordinates> Occurrences;
@@ -361,8 +392,8 @@ public:
   /// Returns the number of virtual registers, as reported by the MRI.
   unsigned getNumVirtRegs() const { return OptVirtRegs.size(); }
 
-  using iterator = SmallVector<OptReg>::iterator;
-  using const_iterator = SmallVector<OptReg>::const_iterator;
+  using iterator = SmallVector<OptReg, 0>::iterator;
+  using const_iterator = SmallVector<OptReg, 0>::const_iterator;
   iterator begin() { return Storage.begin(); }
   iterator end() { return Storage.end(); }
   const_iterator begin() const { return Storage.begin(); }
@@ -546,15 +577,19 @@ public:
   unsigned CandIdx;
 
   /// The maximum estimated benefit in re-assigning the register. Higher is
-  /// better. Only relevant when the candidate has at least one target.
+  /// better. 0 means no beneficial re-assignment.
   unsigned MaxBenefit;
 
   /// TODO
-  SmallBitVector Targets;
+  SmallBitVector GroupTargets;
   /// TODO
   SmallBitVector PinGroups;
   /// Cache to avoid recomputing on each physical register candidate.
-  unsigned TotalScore;
+  unsigned TotalGroupScore;
+  /// TODO
+  SmallBitVector BankTargets;
+  /// TODO
+  unsigned TotalBankConflicts;
 
   bool FailedReassign;
   /// Last epoch at which a re-assignment took place and during which the
@@ -563,16 +598,17 @@ public:
 
   /// Creates the candidate for \p Reg.
   OptRegCandidate(OptReg &Reg, unsigned CandIdx)
-      : Reg(Reg), CandIdx(CandIdx), Targets(NumMSBGroups),
-        PinGroups(NumMSBGroups) {
+      : Reg(Reg), CandIdx(CandIdx), GroupTargets(NumMSBGroups),
+        PinGroups(NumMSBGroups), BankTargets(NumBanks) {
     assert(!Reg.isPinned() && "register cannot be pinned initially");
-    recomputeMaxBenefit();
   }
 
-  unsigned getBenefit(MSBGroup Group) const;
+  unsigned getGroupBenefit(MSBGroup Group) const;
+  
+  unsigned getBankBenefit(RegBank FirstBank) const;
 
   /// Re-computes the candidate's target groups and potential benefit.
-  void recomputeMaxBenefit();
+  void recomputeMaxBenefit(const VirtRegMap &VRM);
 
   /// 0 is an undesirable physical register, anything above that is beneficial.
   unsigned scorePhysReg(MCRegister PhysReg, const VirtRegMap &VRM) const;
@@ -601,7 +637,7 @@ class MaxHeap {
 public:
   /// Constructs the heap, creating a candidate for each unpinned optimizable
   /// register tracked by \p OptRegs.
-  MaxHeap(OptimizableRegs &OptRegs);
+  MaxHeap(OptimizableRegs &OptRegs, const VirtRegMap &VRM);
 
   unsigned size() const { return Slots.size(); }
 
@@ -659,6 +695,8 @@ private:
   /// Maps registers with a corresponding candidate to the latter's index in
   /// \ref Slots.
   DenseMap<const OptReg *, unsigned> OptRegToSlotIdx;
+
+  const VirtRegMap &VRM;
 
   /// Places slot with index \p SlotIdx at heap position \p HeapIdx, keeping the
   /// reverse mapping in sync.
@@ -776,6 +814,29 @@ static MSBGroup getVGPRGroup(Register Reg, const VirtRegMap &VRM) {
       *static_cast<const SIRegisterInfo *>(&VRM.getTargetRegInfo());
   MCRegister PhysReg = Reg.isVirtual() ? VRM.getPhys(Reg) : Reg.asMCReg();
   return TRI.getHWRegIndex(PhysReg) >> GroupSizeLog2;
+}
+
+static SmallBitVector getVGPRBanks(Register Reg, const VirtRegMap &VRM) {
+  const auto &TRI =
+      *static_cast<const SIRegisterInfo *>(&VRM.getTargetRegInfo());
+  MCRegister PhysReg = Reg.isVirtual() ? VRM.getPhys(Reg) : Reg.asMCReg();
+  const TargetRegisterClass *RC = TRI.getMinimalPhysRegClass(PhysReg);
+  unsigned NumRegs = divideCeil(RC->getSizeInBits(), 32);
+  if (NumRegs >= NumBanks)
+    return SmallBitVector(NumBanks, true);
+
+  SmallBitVector Banks(NumBanks);
+  RegBank FirstBank = TRI.getHWRegIndex(PhysReg) % NumBanks;
+  for (unsigned I : seq(NumRegs))
+    Banks.set((FirstBank + I) % NumBanks);
+  return Banks;
+}
+
+static unsigned getFirstVGPRBank(Register Reg, const VirtRegMap &VRM) {
+  const auto &TRI =
+      *static_cast<const SIRegisterInfo *>(&VRM.getTargetRegInfo());
+  MCRegister PhysReg = Reg.isVirtual() ? VRM.getPhys(Reg) : Reg.asMCReg();
+  return TRI.getHWRegIndex(PhysReg) % NumBanks;
 }
 
 /// Returns true if \p RC is confined to the first 256 VGPRs i.e., every
@@ -928,10 +989,12 @@ unsigned MBBModeUsage::getInstrIdxImpl(unsigned InstrIdx, OprdType Oprd) const {
 }
 
 OptReg::OptReg(Register VirtReg, const VirtRegMap &VRM)
-    : VirtReg(VirtReg), MSB(getVGPRGroup(VirtReg, VRM)) {
+    : VirtReg(VirtReg), MSB(getVGPRGroup(VirtReg, VRM)),
+      Banks(getVGPRBanks(VirtReg, VRM)) {
   assert(VirtReg.isVirtual() && "optimizable register should be virtual");
   PinnedScore.fill(0);
   Score.fill(0);
+  BankConflicts.fill(0);
 }
 
 SmallBitVector OptReg::getPinGroups() const {
@@ -964,6 +1027,13 @@ void OptReg::recordNeighborOccurrence(OptReg &NeighborReg) {
     ++Score[NeighborReg.MSB];
 }
 
+void OptReg::recordBankNeighborOccurrence(OptReg &NeighborReg) {
+  assert(&NeighborReg != this && "cannot be neighbor with itself");
+  ++BankNeighbors.insert({&NeighborReg, 0}).first->getSecond();
+  for (RegBank Bank : NeighborReg.Banks.set_bits())
+    ++BankConflicts[Bank];
+}
+
 void OptReg::removeNeighborOccurrence(OptReg &NeighborReg) {
   // Update neighbors.
   auto Neighbor = Neighbors.find(&NeighborReg);
@@ -987,6 +1057,13 @@ void OptReg::recordPhysNeighborOccurrence(Register PhysReg,
   ++PinnedScore[getVGPRGroup(PhysReg, VRM)];
 }
 
+void OptReg::recordBankPhysNeighborOccurrence(Register PhysReg,
+                                              const VirtRegMap &VRM) {
+  assert(PhysReg.isPhysical() && "must be physical register");
+  for (RegBank Bank : getVGPRBanks(PhysReg, VRM).set_bits())
+    ++BankConflicts[Bank];
+}
+
 void OptReg::removePhysNeighborOccurrence(Register PhysReg,
                                           const VirtRegMap &VRM) {
   assert(PhysReg.isPhysical() && "must be physical register");
@@ -995,17 +1072,30 @@ void OptReg::removePhysNeighborOccurrence(Register PhysReg,
   --PinnedScore[PhysGroup];
 }
 
-void OptReg::notifyPhysAssignmentChanged(MSBGroup NewGroup) {
-  if (MSB == NewGroup)
-    return;
-  assert(!IsPinned && "pinned register cannot change MSB group");
-
-  for (const auto &[NeighborReg, NumOcc] : Neighbors) {
-    assert(NeighborReg->Score[MSB] >= NumOcc);
-    NeighborReg->Score[MSB] -= NumOcc;
-    NeighborReg->Score[NewGroup] += NumOcc;
+void OptReg::notifyPhysAssignmentChanged(const VirtRegMap &VRM) {
+  MSBGroup NewGroup = getVGPRGroup(VirtReg, VRM);
+  if (MSB != NewGroup) {
+    assert(!IsPinned && "pinned register cannot change MSB group");
+    for (const auto &[NeighborReg, NumOcc] : Neighbors) {
+      assert(NeighborReg->Score[MSB] >= NumOcc);
+      NeighborReg->Score[MSB] -= NumOcc;
+      NeighborReg->Score[NewGroup] += NumOcc;
+    }
+    MSB = NewGroup;
   }
-  MSB = NewGroup;
+
+  SmallBitVector NewBanks = getVGPRBanks(VirtReg, VRM);
+  if (Banks == NewBanks)
+    return;
+  for (const auto &[NeighborReg, NumOcc] : BankNeighbors) {
+    for (RegBank Bank : Banks.set_bits()) {
+      assert(NeighborReg->BankConflicts[Bank] > 0);
+      --NeighborReg->BankConflicts[Bank];
+    }
+    for (RegBank Bank : NewBanks.set_bits())
+      ++NeighborReg->BankConflicts[Bank];
+  }
+  Banks = NewBanks;
 }
 
 OptimizableRegs::OptimizableRegs(const BitVector &OptVirtRegs,
@@ -1033,6 +1123,37 @@ OptimizableRegs::OptimizableRegs(const BitVector &OptVirtRegs,
     ArrayRef<ModeInstr> Instructions = BlockUsage.getInstructions();
     if (Instructions.empty())
       continue;
+
+    /// FIXME: ugly
+    for (const ModeInstr &MI : Instructions) {
+      SmallVector<OptReg *, 4> SrcRegs;
+      SmallVector<Register, 4> PhysRegs;
+
+      auto AddReg = [&](Register SrcReg) {
+        if (!SrcReg)
+          return;
+        if (SrcReg.isVirtual())
+          SrcRegs.push_back(&(*this)[SrcReg.virtRegIndex()]);
+        else
+          PhysRegs.push_back(SrcReg);
+      };
+      AddReg(MI.Oprds[0]);
+      AddReg(MI.Oprds[1]);
+      AddReg(MI.Oprds[2]);
+
+      for (unsigned I = 0; I < SrcRegs.size(); ++I) {
+        for (unsigned J = I + 1; J < SrcRegs.size(); ++J) {
+          if (SrcRegs[I] == SrcRegs[J])
+            continue;
+          SrcRegs[I]->recordBankNeighborOccurrence(*SrcRegs[J]);
+          SrcRegs[J]->recordBankNeighborOccurrence(*SrcRegs[I]);
+        }
+      }
+      for (Register PhysReg : PhysRegs) {
+        for (OptReg *Reg : SrcRegs)
+          Reg->recordBankPhysNeighborOccurrence(PhysReg, VRM);
+      }
+    }
 
     for (OprdType Oprd : seq(NumOprdTypes)) {
       OptReg *PreviousOptReg = nullptr;
@@ -1389,10 +1510,10 @@ bool OptRegCandidate::operator<(const OptRegCandidate &Other) const {
   return Reg.getVirtIndex() < Other.Reg.getVirtIndex();
 }
 
-unsigned OptRegCandidate::getBenefit(MSBGroup Group) const {
+unsigned OptRegCandidate::getGroupBenefit(MSBGroup Group) const {
   const unsigned CurrentScore = Reg.getCurrentGroupScore();
   const unsigned GroupScore = Reg.getGroupScore(Group);
-  if (!Targets.test(Group))
+  if (!GroupTargets.test(Group))
     return 0;
 
   // The overall benefit of moving MSB group reflects the distribution of scores
@@ -1404,7 +1525,7 @@ unsigned OptRegCandidate::getBenefit(MSBGroup Group) const {
   // current one the register is in exists. This lands the number between 0
   // (identical scores, just more pins in the group) and 100 (all neighbors in
   // the group).
-  unsigned MoveScoreDiff = (GroupScore - CurrentScore) * 100 / TotalScore;
+  unsigned MoveScoreDiff = (GroupScore - CurrentScore) * 100 / TotalGroupScore;
 
   // We want to favor registers which would benefit from being re-assigned to
   // the single MSB group in which they have pinned neighbors (if there is
@@ -1419,47 +1540,82 @@ unsigned OptRegCandidate::getBenefit(MSBGroup Group) const {
   return MoveScoreDiff / 2;
 }
 
-void OptRegCandidate::recomputeMaxBenefit() {
+unsigned OptRegCandidate::getBankBenefit(RegBank FirstBank) const {
+  if (!BankTargets.test(FirstBank))
+    return 0;
+  const unsigned Conflicts = Reg.getNumBankConflicts(FirstBank),
+                 CurrentConflicts = Reg.getCurrentNumBankConflicts();
+  return (Conflicts - CurrentConflicts) * 100 / TotalBankConflicts;
+}
+
+void OptRegCandidate::recomputeMaxBenefit(const VirtRegMap &VRM) {
   FailedReassign = false;
   MaxBenefit = 0;
-  TotalScore = 0;
-  Targets.reset();
+  TotalGroupScore = 0;
+  TotalBankConflicts = 0;
+  GroupTargets.reset();
   PinGroups.reset();
+  BankTargets.reset();
 
-  if (Reg.isPinned())
-    return;
-
-  /// FIXME: remove? If so change pin check in `getBenefit`
-  PinGroups = Reg.getPinGroups();
-  if (PinGroups.count() > 1) {
+  if (!Reg.isPinned()) {
+    /// FIXME: remove? If so change pin check in `getBenefit`
+    PinGroups = Reg.getPinGroups();
     // Registers with unresolved conflicts should not be re-assigned until we
     // have resolved them.
-    return;
+    if (PinGroups.count() <= 1) {
+      for (MSBGroup Group : seq(NumMSBGroups))
+        TotalGroupScore += Reg.getGroupScore(Group);
+
+      const unsigned CurrentScore = Reg.getCurrentGroupScore();
+      const unsigned CurrentPinScore = Reg.getGroupPinnedScore(Reg.getMSB());
+      for (MSBGroup Group : seq(NumMSBGroups)) {
+        unsigned GroupScore = Reg.getGroupScore(Group);
+        if (Group == Reg.getMSB())
+          continue;
+        if (CurrentScore > GroupScore ||
+            (CurrentScore == GroupScore &&
+             CurrentPinScore > Reg.getGroupPinnedScore(Group)))
+          continue;
+        GroupTargets.set(Group);
+      }
+    }
   }
 
-  for (MSBGroup Group : seq(NumMSBGroups))
-    TotalScore += Reg.getGroupScore(Group);
-
-  const unsigned CurrentScore = Reg.getCurrentGroupScore();
-  const unsigned CurrentPinScore = Reg.getGroupPinnedScore(Reg.getMSB());
-  for (MSBGroup Group : seq(NumMSBGroups)) {
-    unsigned GroupScore = Reg.getGroupScore(Group);
-    if (Group == Reg.getMSB())
-      continue;
-    if (CurrentScore > GroupScore ||
-        (CurrentScore == GroupScore &&
-         CurrentPinScore > Reg.getGroupPinnedScore(Group)))
-      continue;
-    Targets.set(Group);
+  const auto &TRI =
+      *static_cast<const SIRegisterInfo *>(&VRM.getTargetRegInfo());
+  MCRegister PhysReg = VRM.getPhys(Reg.getVirt());
+  const TargetRegisterClass *RC = TRI.getMinimalPhysRegClass(PhysReg);
+  unsigned NumRegs = Reg.getNumRegUnits();
+  if (NumRegs < NumBanks) {
+    unsigned Alignment =
+        divideFloorSigned(TRI.getRegClassAlignmentNumBits(RC), 32);
+    RegBank FirstBank = Reg.getFirstBank();
+    const unsigned CurrentNumConflicts = Reg.getCurrentNumBankConflicts();
+    for (RegBank _ : seq(NumBanks - 1)) {
+      if (FirstBank % Alignment == 0) {
+        unsigned BankNumConflicts = Reg.getNumBankConflicts(FirstBank);
+        if (BankNumConflicts < CurrentNumConflicts)
+          BankTargets.set(FirstBank);
+      }
+      FirstBank = (FirstBank + 1) % NumBanks;
+    }
   }
 
-  for (MSBGroup Group : Targets.set_bits())
-    MaxBenefit = std::max(MaxBenefit, getBenefit(Group));
+  for (unsigned NumConflicts : Reg.getBankConflicts())
+    TotalBankConflicts += NumConflicts;
+
+  unsigned MaxGroupBenefit = 0, MaxBankBenefit = 0;
+  for (MSBGroup Group : GroupTargets.set_bits())
+    MaxGroupBenefit = std::max(MaxGroupBenefit, getGroupBenefit(Group));
+  for (RegBank FirstBank : BankTargets.set_bits())
+    MaxBankBenefit = std::max(MaxBankBenefit, getBankBenefit(FirstBank));
+  MaxBenefit = MaxGroupBenefit + MaxBankBenefit;
 }
 
 unsigned OptRegCandidate::scorePhysReg(MCRegister PhysReg,
                                        const VirtRegMap &VRM) const {
-  return getBenefit(getVGPRGroup(PhysReg, VRM));
+  return getGroupBenefit(getVGPRGroup(PhysReg, VRM)) +
+         getBankBenefit(getFirstVGPRBank(PhysReg, VRM));
 }
 
 bool OptRegCandidate::shouldRetry(
@@ -1470,7 +1626,7 @@ bool OptRegCandidate::shouldRetry(
   std::optional<unsigned> CandMBBIdx = Reg.getMBBIdx();
   for (const auto &[Reg, OldPhysReg] : Changes) {
     // The freed register must be in one of our target groups.
-    if (!Targets.test(getVGPRGroup(OldPhysReg, VRM)))
+    if (!GroupTargets.test(getVGPRGroup(OldPhysReg, VRM)))
       continue;
 
     // Registers must have possibly intersecting live-range for re-trying
@@ -1485,7 +1641,7 @@ bool OptRegCandidate::shouldRetry(
   return false;
 }
 
-MaxHeap::MaxHeap(OptimizableRegs &OptRegs) {
+MaxHeap::MaxHeap(OptimizableRegs &OptRegs, const VirtRegMap &VRM) : VRM(VRM) {
   for (OptReg &Reg : OptRegs) {
     if (Reg.isPinned())
       continue;
@@ -1493,6 +1649,7 @@ MaxHeap::MaxHeap(OptimizableRegs &OptRegs) {
     const unsigned SlotIdx = Slots.size();
     const unsigned HeapIdx = HeapToSlot.size();
     Slots.emplace_back(Reg, SlotIdx, HeapIdx);
+    Slots.back().Cand.recomputeMaxBenefit(VRM);
     HeapToSlot.push_back(SlotIdx);
     OptRegToSlotIdx.insert({&Reg, SlotIdx});
     siftUp(HeapIdx);
@@ -1504,7 +1661,7 @@ void MaxHeap::reorderIfExists(const OptReg &Reg) {
   if (Cand == OptRegToSlotIdx.end())
     return;
   Slot &S = Slots[Cand->second];
-  S.Cand.recomputeMaxBenefit();
+  S.Cand.recomputeMaxBenefit(VRM);
 
   // Re-order the tree around the updated slot.
   if (!siftUp(S.HeapIdx))
@@ -1722,13 +1879,12 @@ bool VirtRegReMap::tryReAssign(OptRegCandidate &Cand,
 
 void VirtRegReMap::reassign(OptReg &Reg, MCRegister CurrentPhysReg,
                             MCRegister NewPhysReg) {
-  const MSBGroup NewGroup = getVGPRGroup(NewPhysReg, VRM);
   const LiveInterval &LI = LIS.getInterval(Reg.getVirt());
 
   if (VRM.hasPhys(Reg.getVirt()))
     LRM.unassign(LI);
   LRM.assign(LI, NewPhysReg);
-  Reg.notifyPhysAssignmentChanged(NewGroup);
+  Reg.notifyPhysAssignmentChanged(VRM);
 
   // LastTryEpoch isn't modified: we may not have tried all registers in the
   // group so further attempts to re-assign to it should again try all
@@ -1827,7 +1983,7 @@ bool AMDGPUOptimizeVGPREncoding::run(MachineFunction &MF) {
     // FIXME: There is no need to re-construct the heap every time, we can just
     // let pinned registers fall to the bottom of it since they have no target
     // MSB group by construction.
-    MaxHeap CandidateHeap(OptRegs);
+    MaxHeap CandidateHeap(OptRegs, VRM);
     const unsigned NumCands = CandidateHeap.size();
     LLVM_DEBUG(dbgs() << CandidateHeap.print(VRM, LIS));
 
@@ -1999,7 +2155,7 @@ Printable ModeSetOptimizer::print(const VirtRegMap &VRM) const {
 Printable OptRegCandidate::print(const VirtRegMap &VRM) const {
   return Printable([&](raw_ostream &OS) {
     OS << Reg.print(VRM);
-    if (Targets.none()) {
+    if (GroupTargets.none()) {
       OS << " has no targets";
       return;
     }
@@ -2010,11 +2166,11 @@ Printable OptRegCandidate::print(const VirtRegMap &VRM) const {
     };
 
     OS << " move to ";
-    for (MSBGroup Dst : drop_end(Targets.set_bits())) {
+    for (MSBGroup Dst : drop_end(GroupTargets.set_bits())) {
       PrintMoveScore(Dst);
       OS << " / ";
     }
-    PrintMoveScore(Targets.find_last());
+    PrintMoveScore(GroupTargets.find_last());
     OS << " with maximum benefit " << MaxBenefit;
   });
 }
@@ -2032,7 +2188,7 @@ Printable MaxHeap::print(const VirtRegMap &VRM,
     auto PrintRegs = [&](ArrayRef<const OptRegCandidate *> Cands) -> void {
       SmallVector<const OptRegCandidate *> Candidates, NoTargets;
       for (const OptRegCandidate *Cand : Cands) {
-        if (Cand->Targets.any())
+        if (Cand->GroupTargets.any())
           Candidates.push_back(Cand);
         else
           NoTargets.push_back(Cand);
