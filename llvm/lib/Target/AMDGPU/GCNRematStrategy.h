@@ -39,7 +39,7 @@ namespace llvm {
 ///    register stays if the defining region has users.
 /// 5. The register is not used by or using another register that is going to be
 ///    rematerialized.
-class GCNRematStrategy {
+class GCNRematStrategy : Rematerializer::Listener {
   using RegionBoundaries = Rematerializer::RegionBoundaries;
   using RegisterIdx = Rematerializer::RegisterIdx;
 
@@ -53,7 +53,16 @@ public:
                    MutableArrayRef<GCNRPTracker::LiveRegSet> LiveOuts,
                    LiveIntervals &LIS, const MachineBlockFrequencyInfo &MBFI)
       : Regions(Regions, LiveIns, LiveOuts, LIS, MBFI, MF.getRegInfo()),
-        Remater(MF, Regions, LIS), MF(MF), MRI(MF.getRegInfo()), LIS(LIS) {}
+        Remater(MF, Regions, LIS), DefRegToCandIdx(Rematerializer::NoReg),
+        MF(MF), MRI(MF.getRegInfo()), LIS(LIS) {
+    Remater.addListener(this);
+  }
+
+  void rematerializerNoteRegWillBeDeleted(const Rematerializer &Remater,
+                                          RegisterIdx RegIdx) override;
+
+  void rematerializerNoteMIWillBeDeleted(const Rematerializer &Remater,
+                                         MachineInstr &MI) override;
 
   /// Rematerializes with the goal of reducing the maximum pressure in all \ref
   /// Regions to \p MaxSGPRs SGPRs and \p MaxVGPRs VGPRs. \p SpillReduction
@@ -131,6 +140,9 @@ private:
 
     /// Computes the up-to-date maximum register pressure in \p RegionIdx.
     GCNRegPressure computeMaxRegPressure(unsigned RegionIdx) const;
+
+    /// Removes register \p Reg from all live-maps.
+    void removeFromAllLiveMaps(Register Reg);
 
     /// Removes register \p Reg from the live-ins of regions set in \p LiveIn
     /// and the live-outs of regions set in \p LiveOut.
@@ -210,15 +222,36 @@ private:
     /// candidate.
     GCNRegPressure RPSave;
 
+    /// Users of a rematerializable register inside a specific region.
+    struct UserList {
+      /// The earliest user in the region.
+      MachineInstr *FirstUser;
+      /// All users inside the region, in any order.
+      SmallVector<MachineInstr *, 4> Users;
+    };
+    /// Users of the candidate register, per region.
+    SmallMapVector<unsigned, UserList, 4> Users;
+
     RematCandidate(RegisterIdx RegIdx, unsigned NumRegions)
         : RegIdx(RegIdx), LiveIn(NumRegions), LiveOut(NumRegions),
           Live(NumRegions), UnpredictableRPSave(NumRegions) {}
 
-    /// Initializes the candidate with state-independent characteristics.
+    /// Initializes users of the candidate and returns whether they are
+    /// compatible with the strategy's rematerialization constraints and
+    /// limitations. When they are not, the candidate cannot be rematerialized.
+    /// \p MIRegion maps each instruction inside a region to that region's
+    /// index. Registers in \p MarkedRegs have already been deemed
+    /// rematerializable by the strategy.
+    bool initUsers(const DenseMap<MachineInstr *, unsigned> &MIRegion,
+                   const SmallSet<Register, 4> &MarkedRegs,
+                   const Rematerializer &Remater);
+
+    /// Finalizes the candidate's state with state-independent characteristics.
     /// This doesn't update the actual score (call \ref update for this).
     /// Note: LiveIn/LiveOut must be pre-populated before calling this.
-    void init(const RematRegions &RF, const Rematerializer &Remater,
-              const MachineRegisterInfo &MRI);
+    void finishInit(const RematRegions &RF, const Rematerializer &Remater);
+
+    void deleteUser(const MachineInstr &DelMI, const LiveIntervals &LIS);
 
     /// Updates the rematerialization's score w.r.t. the current \p Targets.
     void update(const RematTargets &Targets);
@@ -309,6 +342,9 @@ private:
   Rematerializer Remater;
   /// Candidates for rematerializations.
   SmallVector<RematCandidate, 0> Candidates;
+  /// Map registers to candidate indices in \ref Candidates. Use \ref
+  /// Rematerializer::NoReg as null value since 0 is a valid index.
+  IndexedMap<unsigned, VirtReg2IndexFunctor> DefRegToCandIdx;
   /// Whether candidates were already created, implying that the rematerializer
   /// was also fully initialized.
   bool CandidatesCreated = false;
@@ -320,15 +356,9 @@ private:
   LiveIntervals &LIS;
 
   /// Creates rematerialization candidates. The strategy has more restrictions
-  /// on what it can rematerialize compared to the rematerializer.
-  void createCandidates();
-
-  /// Determines whether users of rematerialization candidate \p CandIdx are
-  /// compatible with the strategy's rematerialization constraints/limitations.
-  /// Registers in \p MarkedRegs have already been deemed rematerializable by
-  /// the strategy.
-  bool candidateHasValidUsers(RegisterIdx CandIdx,
-                              const SmallSet<Register, 4> &MarkedRegs) const;
+  /// on what it can rematerialize compared to the rematerializer. \p MIRegion
+  /// maps each instruction inside a region to that region's index.
+  void createCandidates(const DenseMap<MachineInstr *, unsigned> &MIRegion);
 };
 
 } // namespace llvm

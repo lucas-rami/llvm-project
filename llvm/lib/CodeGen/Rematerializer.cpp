@@ -26,7 +26,6 @@
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/MC/LaneBitmask.h"
 #include "llvm/Support/Debug.h"
-#include <optional>
 
 #define DEBUG_TYPE "rematerializer"
 
@@ -75,21 +74,6 @@ static Register getRegDependency(const MachineOperand &MO) {
   return Reg;
 }
 
-RegisterIdx Rematerializer::rematerializeToRegion(RegisterIdx RootIdx,
-                                                  unsigned UseRegion,
-                                                  DependencyReuseInfo &DRI) {
-  MachineInstr *FirstMI =
-      getReg(RootIdx).getRegionUseBounds(UseRegion, LIS).first;
-  // If there are no users in the region, rematerialize the register at the very
-  // end of the region.
-  MachineBasicBlock::iterator InsertPos =
-      FirstMI ? FirstMI : Regions[UseRegion].Bounds.second;
-  RegisterIdx NewRegIdx =
-      rematerializeToPos(RootIdx, UseRegion, InsertPos, DRI);
-  transferRegionUsers(RootIdx, NewRegIdx, UseRegion);
-  return NewRegIdx;
-}
-
 RegisterIdx
 Rematerializer::rematerializeToPos(RegisterIdx RootIdx, unsigned UseRegion,
                                    MachineBasicBlock::iterator InsertPos,
@@ -120,53 +104,23 @@ Rematerializer::rematerializeToPos(RegisterIdx RootIdx, unsigned UseRegion,
 }
 
 void Rematerializer::transferUser(RegisterIdx FromRegIdx, RegisterIdx ToRegIdx,
-                                  unsigned UserRegion, MachineInstr &UserMI) {
+                                  MachineInstr &UserMI) {
   transferUserImpl(FromRegIdx, ToRegIdx, UserMI);
-
-  Regs[ToRegIdx].addUser(&UserMI, UserRegion);
   extendToNewUsers(ToRegIdx, &UserMI);
-
-  Regs[FromRegIdx].eraseUser(&UserMI, UserRegion);
   shrinkToUses(FromRegIdx);
 }
 
-void Rematerializer::transferRegionUsers(RegisterIdx FromRegIdx,
-                                         RegisterIdx ToRegIdx,
-                                         unsigned UseRegion) {
-  Reg &FromReg = Regs[FromRegIdx];
-  auto UsesIt = FromReg.Uses.find(UseRegion);
-  if (UsesIt == FromReg.Uses.end())
-    return;
-
-  const SmallDenseSet<MachineInstr *, 4> &RegionUsers = UsesIt->getSecond();
-  SmallVector<MachineInstr *, 4> NewUsers;
-  for (MachineInstr *UserMI : RegionUsers) {
+void Rematerializer::transferUsers(RegisterIdx FromRegIdx, RegisterIdx ToRegIdx,
+                                   ArrayRef<MachineInstr *> Users) {
+  for (MachineInstr *UserMI : Users)
     transferUserImpl(FromRegIdx, ToRegIdx, *UserMI);
-    NewUsers.push_back(UserMI);
-  }
-
-  extendToNewUsers(ToRegIdx, NewUsers);
-  Regs[ToRegIdx].addUsers(RegionUsers, UseRegion);
-
-  FromReg.Uses.erase(UseRegion);
+  extendToNewUsers(ToRegIdx, Users);
   shrinkToUses(FromRegIdx);
 }
 
 void Rematerializer::transferAllUsers(RegisterIdx FromRegIdx,
                                       RegisterIdx ToRegIdx) {
-  Reg &FromReg = Regs[FromRegIdx];
-  SmallVector<MachineInstr *, 4> NewUsers;
-  for (const auto &[UseRegion, RegionUsers] : FromReg.Uses) {
-    for (MachineInstr *UserMI : RegionUsers) {
-      transferUserImpl(FromRegIdx, ToRegIdx, *UserMI);
-      NewUsers.push_back(UserMI);
-    }
-    Regs[ToRegIdx].addUsers(RegionUsers, UseRegion);
-  }
-  extendToNewUsers(ToRegIdx, NewUsers);
-
-  FromReg.Uses.clear();
-  deleteReg(FromRegIdx);
+  transferUsers(FromRegIdx, ToRegIdx, getReg(FromRegIdx).users(MRI));
 }
 
 void Rematerializer::transferUserImpl(RegisterIdx FromRegIdx,
@@ -180,6 +134,7 @@ void Rematerializer::transferUserImpl(RegisterIdx FromRegIdx,
                     << printID(ToRegIdx) << ": " << printUser(&UserMI) << '\n');
 
   Register FromReg = getReg(FromRegIdx).getDefReg();
+  assert(UserMI.findRegisterUseOperand(FromReg, &TRI) && "not a user");
   UserMI.substituteRegister(FromReg, getReg(ToRegIdx).getDefReg(), 0, TRI);
 
   RegisterIdx UserRegIdx = getDefRegIdx(UserMI);
@@ -249,62 +204,18 @@ bool Rematerializer::isRegIdenticalAtUses(Register Reg, LaneBitmask Mask,
   return true;
 }
 
-RegisterIdx Rematerializer::findRematInRegion(RegisterIdx RegIdx,
-                                              unsigned Region,
-                                              SlotIndex Before) const {
-  auto It = Rematerializations.find(getOriginOrSelf(RegIdx));
-  if (It == Rematerializations.end())
-    return NoReg;
-  const RematsOf &Remats = It->getSecond();
-
-  SlotIndex BestSlot;
-  RegisterIdx BestRegIdx = NoReg;
-  for (RegisterIdx RematRegIdx : Remats) {
-    const Reg &RematReg = getReg(RematRegIdx);
-    if (RematReg.DefRegion != Region || RematReg.Uses.empty())
-      continue;
-    SlotIndex RematRegSlot =
-        LIS.getInstructionIndex(*RematReg.getLastDef()).getRegSlot();
-    if (RematRegSlot < Before &&
-        (BestRegIdx == NoReg || RematRegSlot > BestSlot)) {
-      BestSlot = RematRegSlot;
-      BestRegIdx = RematRegIdx;
-    }
-  }
-  return BestRegIdx;
-}
-
 void Rematerializer::deleteReg(RegisterIdx RootIdx) {
-  assert(getReg(RootIdx).Uses.empty() && "register still has uses");
+  assert(!getReg(RootIdx).hasUser(MRI) && "register still has uses");
 
-  // Traverse the root's dependency DAG depth-first to find the set of registers
-  // we can delete and a legal order to delete them in.
-  SmallVector<RegisterIdx, 4> DepDAG{RootIdx};
-  SmallVector<RegisterIdx, 8> DeleteOrder{RootIdx};
-  do {
-    // A deleted register's dependencies may be deletable too.
-    const Reg &DeleteReg = getReg(DepDAG.pop_back_val());
-    for (RegisterIdx DepRegIdx : DeleteReg.Dependencies) {
-      // All dependencies lose a user (the deleted register).
-      Reg &DepReg = Regs[DepRegIdx];
-      for (MachineInstr *DefMI : DeleteReg.Defs) {
-        if (DepReg.tryEraseUser(DefMI, DeleteReg.DefRegion) &&
-            DepReg.Uses.empty()) {
-          // The if condition will only be true at most once for any given
-          // register because, once the dependency no longer has any user,
-          // tryEraseUser will always produce false. We can therefore safely use
-          // vectors instead of sets for determining deletable registers.
-          DeleteOrder.push_back(DepRegIdx);
-          DepDAG.push_back(DepRegIdx);
-          break;
-        }
-      }
-    }
-  } while (!DepDAG.empty());
+  // Delete defining instructions of registers with no users.
+  SmallSetVector<RegisterIdx, 8> DeleteOrder;
+  DeleteOrder.insert(RootIdx);
+  for (unsigned Idx = 0; Idx < DeleteOrder.size(); ++Idx) {
+    unsigned DeleteIdx = DeleteOrder[Idx];
+    Reg &DeleteReg = Regs[DeleteIdx];
 
-  for (RegisterIdx RegIdx : DeleteOrder) {
-    preDeletion(RegIdx);
-    Reg &DeleteReg = Regs[RegIdx];
+    // Delete the register.
+    preDeletion(DeleteIdx);
     Register DefReg = DeleteReg.getDefReg();
     for (MachineInstr *DefMI : reverse(DeleteReg.Defs)) {
       LIS.RemoveMachineInstrFromMaps(*DefMI);
@@ -312,6 +223,13 @@ void Rematerializer::deleteReg(RegisterIdx RootIdx) {
     }
     LIS.removeInterval(DefReg);
     DeleteReg.Defs.clear();
+
+    // A deleted register's dependencies may be deletable too: the just deleted
+    // register's def(s) may have been their last user(s).
+    for (RegisterIdx DepRegIdx : DeleteReg.Dependencies) {
+      if (!getReg(DepRegIdx).hasUser(MRI))
+        DeleteOrder.insert(DepRegIdx);
+    }
   }
 
   SmallSet<RegisterIdx, 8> ShrinkRematRegs;
@@ -322,7 +240,7 @@ void Rematerializer::deleteReg(RegisterIdx RootIdx) {
     for (RegisterIdx DepRegIdx : getReg(DeletedRegIdx).Dependencies) {
       const Reg &DepReg = getReg(DepRegIdx);
       if (DepReg.isAlive() && ShrinkRematRegs.insert(DepRegIdx).second) {
-        assert(!DepReg.Uses.empty() && "dep should have uses");
+        assert(DepReg.hasUser(MRI) && "dep should have uses");
         shrinkToUses(DepRegIdx);
       }
     }
@@ -351,7 +269,6 @@ void Rematerializer::DeadDefDelegate::LRE_WillEraseInstruction(
     const MachineBasicBlock::iterator DelIt = MI->getIterator();
     const LiveIntervals &LIS = Remater.LIS;
     SlotIndex MISlot = LIS.getInstructionIndex(*MI);
-    unsigned MIRegion = RematRegion::NoRegion;
     for (auto [RegionIdx, Region] : enumerate(Remater.Regions)) {
       auto &[RegionBegin, RegionEnd] = Region.Bounds;
       // The MI may be the (exclusive) upper bound of a region. The bound must
@@ -359,10 +276,8 @@ void Rematerializer::DeadDefDelegate::LRE_WillEraseInstruction(
       if (RegionEnd == DelIt) {
         if (RegionBegin == DelIt)
           Remater.changeRegionBegin(RegionIdx, std::next(RegionBegin));
-        MIRegion = Remater.changeRegionEnd(RegionIdx, std::next(RegionEnd));
-        if (MIRegion == RegionIdx)
-          return;
-        break;
+        Remater.changeRegionEnd(RegionIdx, std::next(RegionEnd));
+        return;
       }
 
       MachineBasicBlock::iterator FirstMI =
@@ -381,37 +296,16 @@ void Rematerializer::DeadDefDelegate::LRE_WillEraseInstruction(
           continue;
 
         // We have found the region the MI is a part of.
-        MIRegion = RegionIdx;
         if (RegionBegin == DelIt)
           Remater.changeRegionBegin(RegionIdx, std::next(RegionBegin));
-        break;
+        return;
       }
-    }
-
-    // All rematerializable registers that the MI uses must be notified. No
-    // rematerializable register can be used by an instruction outside
-    // rematerialization regions, so we can bail out early if the MI is outside
-    // regions.
-    if (MIRegion == RematRegion::NoRegion)
-      return;
-    SmallDenseSet<Register, 2> UsedRegs;
-    for (const MachineOperand &MO : MI->all_uses()) {
-      Register Reg = MO.getReg();
-      if (Reg.isVirtual() && !UsedRegs.insert(Reg).second)
-        continue;
-      auto RematRegUse = Remater.RegToIdx.find(Reg);
-      if (RematRegUse == Remater.RegToIdx.end())
-        continue;
-      Remater.Regs[RematRegUse->second].eraseUser(MI, MIRegion);
     }
     return;
   }
-  // This is a rematerializable register.
 
-  // All rematerializable dependencies must be notified.
+  // This is a rematerializable register.
   Reg &DeleteReg = Remater.Regs[RegIdx];
-  for (RegisterIdx DepRegIdx : DeleteReg.Dependencies)
-    Remater.Regs[DepRegIdx].tryEraseUser(MI, DeleteReg.DefRegion);
 
   // The constraint that no other register reads any intermediate value of a
   // register defined over multiple MI implies that the live range editor will
@@ -425,9 +319,9 @@ void Rematerializer::DeadDefDelegate::LRE_WillEraseInstruction(
   if (!DeleteReg.isAlive())
     return;
   assert(DeleteReg.getLastDef() == MI && "last def should be deleted first");
-  assert(DeleteReg.Uses.empty() && "register should no longer have uses");
+  assert(!DeleteReg.hasUser(Remater.MRI) && "reg should no longer have uses");
 
-  // The live-reange editor will delete all defining instructions from the MIR
+  // The live-range editor will delete all defining instructions from the MIR
   // as well as the register's live-range, so we just need to clear out the defs
   // vector.
   Remater.preDeletion(RegIdx);
@@ -463,7 +357,7 @@ void Rematerializer::preDeletion(RegisterIdx DeleteRegIdx) {
     Rematerializations.erase(OriginIdx);
 }
 
-bool Rematerializer::analyze() {
+bool Rematerializer::analyze(DenseMap<MachineInstr *, unsigned> &MIRegion) {
   Regs.clear();
   UnrematableDeps.clear();
   Origins.clear();
@@ -472,8 +366,6 @@ bool Rematerializer::analyze() {
   if (Regions.empty())
     return false;
 
-  /// Maps all MIs to their parent region.
-  DenseMap<MachineInstr *, unsigned> MIRegion;
   /// Maps basic blocks to the regions they contain.
   DenseMap<const MachineBasicBlock *,
            SmallVector<std::pair<unsigned, SlotIndex>, 4>>
@@ -585,23 +477,18 @@ void Rematerializer::addRegIfRematerializable(
   // Collect the candidate's direct users, both rematerializable and
   // unrematerializable.
   const bool MoreThanOneDef = RematReg.Defs.size() > 1;
-  for (MachineInstr &UseMI : MRI.use_nodbg_instructions(DefReg)) {
-    // We are only interested in users that do not define part of the register.
-    if (DefSet.contains(&UseMI))
-      continue;
-    // MIs outside provided regions cannot be tracked so the registers they use
-    // are not safely rematerializable.
-    auto UseRegion = MIRegion.find(&UseMI);
-    if (UseRegion == MIRegion.end())
-      return;
-    // Disallow reads before the last def.
-    if (MoreThanOneDef && RematReg.DefRegion == UseRegion->second &&
-        LastDefSlot > LIS.getInstructionIndex(UseMI))
-      return;
-
-    RematReg.addUser(&UseMI, UseRegion->second);
+  SlotIndex FirstDefSlot =
+      MoreThanOneDef ? LIS.getInstructionIndex(*RematReg.getFirstDef())
+                     : LastDefSlot;
+  if (MoreThanOneDef) {
+    for (MachineInstr *UseMI : RematReg.users(MRI)) {
+      SlotIndex UseSlot = LIS.getInstructionIndex(*UseMI);
+      // Disallow reads before the last def.
+      if (FirstDefSlot < UseSlot && UseSlot < LastDefSlot)
+        return;
+    }
   }
-  if (RematReg.Uses.empty())
+  if (!RematReg.hasUser(MRI))
     return;
 
   // Collect the candidate's dependencies, rematerializable or not. If the same
@@ -634,7 +521,6 @@ void Rematerializer::addRegIfRematerializable(
   if (MoreThanOneDef) {
     // A def of an unrematerializable dependency between the defs of the
     // register under consideration makes the latter unrematerializable.
-    SlotIndex FirstDefSlot = LIS.getInstructionIndex(*RematReg.getFirstDef());
     for (const auto &[UnrematDepReg, _] : UnrematDeps) {
       for (MachineInstr &UnrematDefMI : MRI.def_instructions(UnrematDepReg)) {
         SlotIndex UnrematDefSlot = LIS.getInstructionIndex(UnrematDefMI);
@@ -826,17 +712,13 @@ void Rematerializer::postRematerialization(
 
     SmallVector<MachineInstr *, 2> DefsUsingNewDep;
     for (MachineInstr *DefMI : RematReg.Defs) {
-      bool NewDefHasReg = false;
       for (MachineOperand &MO : DefMI->operands()) {
         if (!MO.isReg() || MO.getReg() != OldReg)
           continue;
-        NewDefHasReg = true;
         DefsUsingNewDep.push_back(DefMI);
         if (OldDepRegIdx != NewDepRegIdx)
           MO.substVirtReg(NewReg, 0, TRI);
       }
-      if (NewDefHasReg)
-        Regs[NewDepRegIdx].addUser(DefMI, RematReg.DefRegion);
     }
     assert(!DefsUsingNewDep.empty() && "no user of dependency");
     extendToNewUsers(NewDepRegIdx, DefsUsingNewDep);
@@ -902,7 +784,7 @@ void Rematerializer::extendToNewUsers(RegisterIdx RegIdx,
   LLVM_DEBUG({
     if (ExtendReg.getLastDef()->getOperand(0).isDead())
       dbgs() << "Clearing dead flag for "
-             << printRematReg(RegIdx, /*SkipRegions=*/false,
+             << printRematReg(RegIdx,
                               /*DefIdx=*/ExtendReg.Defs.size() - 1)
              << '\n';
   });
@@ -942,7 +824,7 @@ void Rematerializer::extendInterval(LiveInterval &LI, LaneBitmask Mask,
 void Rematerializer::shrinkToUses(RegisterIdx RegIdx) {
   Reg &ShrinkReg = Regs[RegIdx];
   assert(ShrinkReg.isAlive() && "register must be alive");
-  if (ShrinkReg.Uses.empty()) {
+  if (!ShrinkReg.hasUser(MRI)) {
     deleteReg(RegIdx);
     return;
   }
@@ -980,59 +862,26 @@ void Rematerializer::shrinkToUsesUnremat(Register Reg) {
       .eliminateDeadDefs(DeadDefs);
 }
 
-std::pair<MachineInstr *, MachineInstr *>
-Rematerializer::Reg::getRegionUseBounds(unsigned UseRegion,
-                                        const LiveIntervals &LIS) const {
-  auto It = Uses.find(UseRegion);
-  if (It == Uses.end())
-    return {nullptr, nullptr};
-  const RegionUsers &RegionUsers = It->getSecond();
-  assert(!RegionUsers.empty() && "empty userset in region");
-
-  auto User = RegionUsers.begin(), UserEnd = RegionUsers.end();
-  MachineInstr *FirstMI = *User, *LastMI = FirstMI;
-  SlotIndex FirstIndex = LIS.getInstructionIndex(*FirstMI),
-            LastIndex = FirstIndex;
-
-  while (++User != UserEnd) {
-    SlotIndex UserIndex = LIS.getInstructionIndex(**User);
-    if (UserIndex < FirstIndex) {
-      FirstIndex = UserIndex;
-      FirstMI = *User;
-    } else if (UserIndex > LastIndex) {
-      LastIndex = UserIndex;
-      LastMI = *User;
-    }
+SmallVector<MachineInstr *>
+Rematerializer::Reg::users(const MachineRegisterInfo &MRI) const {
+  if (!isAlive())
+    return {};
+  // The same instruction may be visited multiple times if its operands reading
+  // the register are not contiguous in the register's use list.
+  SmallVector<MachineInstr *> Users;
+  SmallPtrSet<MachineInstr *, 4> SeenUsers;
+  for (MachineInstr &MI : MRI.use_nodbg_instructions(getDefReg())) {
+    if (isUser(MI) && SeenUsers.insert(&MI).second)
+      Users.push_back(&MI);
   }
-
-  return {FirstMI, LastMI};
+  return Users;
 }
 
-void Rematerializer::Reg::addUser(MachineInstr *MI, unsigned Region) {
-  Uses[Region].insert(MI);
-}
-
-void Rematerializer::Reg::addUsers(const RegionUsers &NewUsers,
-                                   unsigned Region) {
-  Uses[Region].insert_range(NewUsers);
-}
-
-void Rematerializer::Reg::eraseUser(MachineInstr *MI, unsigned Region) {
-  RegionUsers &RUsers = Uses.at(Region);
-  assert(RUsers.contains(MI) && "user not in region");
-  if (RUsers.size() == 1)
-    Uses.erase(Region);
-  else
-    RUsers.erase(MI);
-}
-
-bool Rematerializer::Reg::tryEraseUser(MachineInstr *MI, unsigned Region) {
-  auto RegionUsers = Uses.find(Region);
-  if (RegionUsers == Uses.end() || !RegionUsers->getSecond().erase(MI))
+bool Rematerializer::Reg::hasUser(const MachineRegisterInfo &MRI) const {
+  if (!isAlive())
     return false;
-  if (RegionUsers->getSecond().empty())
-    Uses.erase(Region);
-  return true;
+  return any_of(MRI.use_nodbg_instructions(getDefReg()),
+                [&](const MachineInstr &MI) { return isUser(MI); });
 }
 
 Printable Rematerializer::printDependencyDAG(RegisterIdx RootIdx) const {
@@ -1057,7 +906,7 @@ Printable Rematerializer::printDependencyDAG(RegisterIdx RootIdx) const {
     OS << printID(RootIdx) << " has " << Regs.size() - 1 << " dependencies\n";
     for (const auto &[RegIdx, Depth] : Regs) {
       OS << indent(Depth, 2) << (Depth ? '|' : '*') << ' '
-         << printRematReg(RegIdx, /*SkipRegions=*/Depth) << '\n';
+         << printRematReg(RegIdx) << '\n';
     }
     OS << printRegUsers(RootIdx);
   });
@@ -1075,52 +924,11 @@ Printable Rematerializer::printID(RegisterIdx RegIdx) const {
   });
 }
 
-Printable Rematerializer::printRematReg(RegisterIdx RegIdx, bool SkipRegions,
+Printable Rematerializer::printRematReg(RegisterIdx RegIdx,
                                         unsigned DefIdx) const {
-  return Printable([&, RegIdx, SkipRegions, DefIdx](raw_ostream &OS) {
+  return Printable([&, RegIdx, DefIdx](raw_ostream &OS) {
     const Reg &PrintReg = getReg(RegIdx);
     OS << printID(RegIdx);
-    if (!SkipRegions) {
-      OS << " [" << PrintReg.DefRegion;
-      if (!PrintReg.Uses.empty()) {
-        assert(PrintReg.isAlive() && "dead register cannot have uses");
-        const LiveInterval &LI = LIS.getInterval(PrintReg.getDefReg());
-        // First display all regions in which the register is live-through and
-        // not used.
-        bool First = true;
-        for (const auto &[I, Region] : enumerate(Regions)) {
-          if (PrintReg.Uses.contains(I))
-            continue;
-          // The register must be live at the live-ins and live-outs of the
-          // region.
-          const auto &[Begin, End] = Region.Bounds;
-          MachineBasicBlock::iterator LiveIn =
-              skipDebugInstructionsForward(Begin, End);
-          if (LiveIn == End) {
-            // The region has no non-debug instructions, it's hard to assess
-            // whether the register is live across it without an index.
-            continue;
-          }
-          // LiveIn is inside the range and a non-debug instruction so we know
-          // this will also point to a non-debug instruction within the region.
-          MachineBasicBlock::iterator LiveOut =
-              skipDebugInstructionsBackward(std::prev(End), Begin);
-          if (LI.liveAt(LIS.getInstructionIndex(*LiveIn)) &&
-              LI.liveAt(LIS.getInstructionIndex(*LiveOut).getDeadSlot())) {
-            OS << (First ? " - " : ",") << I;
-            First = false;
-          }
-        }
-        OS << (First ? " --> " : " -> ");
-
-        // Then display regions in which the register is used.
-        auto It = PrintReg.Uses.begin();
-        OS << It->first;
-        while (++It != PrintReg.Uses.end())
-          OS << "," << It->first;
-      }
-      OS << "] ";
-    }
     if (PrintReg.isAlive()) {
       assert(DefIdx < PrintReg.Defs.size() && "out-of-bound def");
       MachineInstr &PrintDef = *PrintReg.Defs[DefIdx];
@@ -1135,27 +943,18 @@ Printable Rematerializer::printRematReg(RegisterIdx RegIdx, bool SkipRegions,
 
 Printable Rematerializer::printRegUsers(RegisterIdx RegIdx) const {
   return Printable([&, RegIdx](raw_ostream &OS) {
-    for (const auto &[UseRegion, Users] : getReg(RegIdx).Uses) {
-      for (MachineInstr *MI : Users)
-        OS << "  User " << printUser(MI, UseRegion) << '\n';
-    }
+    for (const MachineInstr *UserMI : getReg(RegIdx).users(MRI))
+      OS << "  User " << printUser(UserMI) << '\n';
   });
 }
 
-Printable Rematerializer::printUser(const MachineInstr *MI,
-                                    std::optional<unsigned> UseRegion) const {
-  return Printable([&, MI, UseRegion](raw_ostream &OS) {
+Printable Rematerializer::printUser(const MachineInstr *MI) const {
+  return Printable([&, MI](raw_ostream &OS) {
     RegisterIdx RegIdx = getDefRegIdx(*MI);
-    if (RegIdx != NoReg) {
+    if (RegIdx != NoReg)
       OS << printID(RegIdx);
-    } else {
-      OS << "(-/-)[";
-      if (UseRegion)
-        OS << *UseRegion;
-      else
-        OS << '?';
-      OS << ']';
-    }
+    else
+      OS << "(-/-)[#" << MI->getParent()->getNumber() << ']';
     OS << ' ';
     MI->print(OS, /*IsStandalone=*/true, /*SkipOpers=*/false,
               /*SkipDebugLoc=*/false, /*AddNewLine=*/false);

@@ -9,6 +9,7 @@
 #include "llvm/CodeGen/Rematerializer.h"
 #include "CodeGenTestBase.h"
 #include "llvm/CodeGen/LiveIntervals.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/RegisterPressure.h"
 #include "llvm/Config/Targets.h"
 #include "llvm/Support/TargetSelect.h"
@@ -41,7 +42,8 @@ struct RematerializerWrapper {
       : MF(MF), LIS(LIS), Remater(MF, Regions, LIS) {
     for (const RegionBoundaries &Region : Regions)
       RegionSizes.push_back(std::distance(Region.first, Region.second));
-    Remater.analyze();
+    DenseMap<MachineInstr *, unsigned> MIRegion;
+    Remater.analyze(MIRegion);
     NumRematRegs = Remater.getNumRegs();
   }
 
@@ -52,16 +54,100 @@ struct RematerializerWrapper {
 
   /// Returns the number of users of rematerializable register \p RegIdx.
   unsigned getNumUsers(RegisterIdx RegIdx) const {
-    unsigned NumUsers = 0;
-    for (const auto &[_, RegionUses] : Remater.getReg(RegIdx).Uses)
-      NumUsers += RegionUses.size();
-    return NumUsers;
+    const Rematerializer::Reg &Reg = Remater.getReg(RegIdx);
+    return Reg.users(MF.getRegInfo()).size();
+  }
+
+  /// Returns the block with number \p BlockIdx.
+  MachineBasicBlock &getBlock(unsigned BlockIdx) const {
+    return *MF.getBlockNumbered(BlockIdx);
+  }
+
+  /// Returns the users of register \p RegIdx in block \p BlockIdx, in
+  /// instruction order.
+  SmallVector<MachineInstr *> getBlockUsers(RegisterIdx RegIdx,
+                                            unsigned BlockIdx) const {
+    const MachineBasicBlock &MBB = getBlock(BlockIdx);
+    SmallVector<MachineInstr *> Users =
+        Remater.getReg(RegIdx).users(MF.getRegInfo());
+    erase_if(Users, [&](MachineInstr *MI) { return MI->getParent() != &MBB; });
+    sort(Users, [&](MachineInstr *LHS, MachineInstr *RHS) {
+      return LIS.getInstructionIndex(*LHS) < LIS.getInstructionIndex(*RHS);
+    });
+    return Users;
   }
 
   /// Returns the number of MIs in region \p RegionIdx.
   unsigned getRegionSize(unsigned RegionIdx) const {
     const RegionBoundaries &Region = Remater.getRegion(RegionIdx);
     return std::distance(Region.first, Region.second);
+  }
+
+  /// Transfers all users of register \p FromRegIdx in block \p BlockIdx to
+  /// register \p ToRegIdx.
+  void transferBlockUsers(RegisterIdx FromRegIdx, RegisterIdx ToRegIdx,
+                          unsigned BlockIdx) {
+    SmallVector<MachineInstr *> Users = getBlockUsers(FromRegIdx, BlockIdx);
+    if (!Users.empty())
+      Remater.transferUsers(FromRegIdx, ToRegIdx, Users);
+  }
+
+  /// Rematerializes register \p RegIdx just before its first user inside block
+  /// \p BlockIdx (or before the block's first terminator if it has no user
+  /// there), transfers all its users in the block to the new register, and
+  /// returns the latter's index. Only usable with region vectors built by \ref
+  /// RematerializerTest::buildRegionsByTerminator (one region per block), since
+  /// \p BlockIdx is also passed as the region index to \ref
+  /// Rematerializer::rematerializeToPos.
+  RegisterIdx rematerializeToBlock(RegisterIdx RegIdx, unsigned BlockIdx,
+                                   Rematerializer::DependencyReuseInfo &DRI) {
+    MachineBasicBlock &MBB = getBlock(BlockIdx);
+    SmallVector<MachineInstr *> Users = getBlockUsers(RegIdx, BlockIdx);
+    MachineBasicBlock::iterator InsertPos =
+        Users.empty() ? MBB.getFirstTerminator() : Users.front()->getIterator();
+    RegisterIdx NewRegIdx =
+        Remater.rematerializeToPos(RegIdx, BlockIdx, InsertPos, DRI);
+    if (!Users.empty())
+      Remater.transferUsers(RegIdx, NewRegIdx, Users);
+    return NewRegIdx;
+  }
+
+  /// Rematerializes register \p RegIdx just before its first user inside region
+  /// \p RegionIdx (or at the end of the region if it has no user there),
+  /// transfers all its users in the region to the new register, and returns the
+  /// latter's index.
+  RegisterIdx rematerializeToRegion(RegisterIdx RegIdx, unsigned RegionIdx,
+                                    Rematerializer::DependencyReuseInfo &DRI) {
+    const RegionBoundaries &Region = Remater.getRegion(RegionIdx);
+    MachineBasicBlock::iterator FirstMI = skipDebugInstructionsForward(
+                                    Region.first, Region.second),
+                                LastMI = skipDebugInstructionsBackward(
+                                    Region.second, Region.first);
+    assert(FirstMI != Region.second);
+    SlotIndex FirstSlot = LIS.getInstructionIndex(*FirstMI),
+              LastSlot = LIS.getInstructionIndex(*LastMI);
+
+    SmallVector<MachineInstr *> Users = Remater.getReg(RegIdx).users(
+                                    MF.getRegInfo()),
+                                RegionUsers;
+    MachineBasicBlock::iterator InsertPos;
+    SlotIndex MinSlot;
+    for (MachineInstr *UserMI : make_early_inc_range(Users)) {
+      SlotIndex Slot = LIS.getInstructionIndex(*UserMI);
+      if (Slot < FirstSlot || Slot > LastSlot)
+        continue;
+      RegionUsers.push_back(UserMI);
+      if (!MinSlot.isValid() || Slot < MinSlot) {
+        MinSlot = Slot;
+        InsertPos = UserMI->getIterator();
+      }
+    }
+    if (!MinSlot.isValid())
+      InsertPos = Region.second;
+    RegisterIdx NewRegIdx =
+        Remater.rematerializeToPos(RegIdx, RegionIdx, InsertPos, DRI);
+    Remater.transferUsers(RegIdx, NewRegIdx, RegionUsers);
+    return NewRegIdx;
   }
 
   /// Expects that \p NumMIs were added to region \p RegionIdx.
@@ -76,8 +162,8 @@ struct RematerializerWrapper {
     return *this;
   }
 
-  /// Expects that \p NumMIs were move from region \p FromRegionIdx to region \p
-  /// ToRegionIdx.
+  /// Expects that \p NumMIs were moved from region \p FromRegionIdx to region
+  /// \p ToRegionIdx.
   RematerializerWrapper &moveMIs(unsigned FromRegionIdx, unsigned ToRegionIdx,
                                  unsigned NumMIs) {
     return removeMIs(FromRegionIdx, NumMIs).addMIs(ToRegionIdx, NumMIs);
@@ -248,7 +334,7 @@ TEST_F(RematerializerTest, TreeRematRollback) {
     const RegisterIdx Cst0 = 0, Cst1 = 1, Add01 = 2, Cst3 = 3, Add23 = 4;
 
     // Rematerialize Add23 with all transitive dependencies.
-    RW->rematerializeToRegion(Add23, MBB1, DRI);
+    RW.rematerializeToBlock(Add23, MBB1, DRI);
 
     EXPECT_NO_USERS(Cst0);
     EXPECT_NO_USERS(Cst1);
@@ -267,7 +353,7 @@ TEST_F(RematerializerTest, TreeRematRollback) {
 
     // Rematerialize Add23 only with its direct dependencies, reuse the rest.
     DRI.clear().reuse(Cst0).reuse(Cst1);
-    RW->rematerializeToRegion(Add23, MBB1, DRI);
+    RW.rematerializeToBlock(Add23, MBB1, DRI);
 
     EXPECT_NUM_USERS(Cst0, 1);
     EXPECT_NUM_USERS(Cst1, 1);
@@ -286,7 +372,7 @@ TEST_F(RematerializerTest, TreeRematRollback) {
 
     // Rematerialize Add23 only with its direct dependencies as before, but
     // with as fine-grained operations as possible.
-    MachineInstr *NopMI = &*RW->getRegion(MBB1).first;
+    MachineInstr *NopMI = &*RW.getBlock(MBB1).begin();
 
     DRI.clear().reuse(Cst0).reuse(Cst1);
     const RegisterIdx RematAdd01 =
@@ -310,7 +396,7 @@ TEST_F(RematerializerTest, TreeRematRollback) {
     EXPECT_NUM_USERS(RematAdd01, 1);
     EXPECT_NUM_USERS(RematCst3, 1);
 
-    RW->transferUser(Add23, RematAdd23, MBB1, *NopMI);
+    RW->transferUser(Add23, RematAdd23, *NopMI);
     EXPECT_NO_USERS(Add23);
     EXPECT_NUM_USERS(RematAdd23, 1);
 
@@ -342,14 +428,14 @@ TEST_F(RematerializerTest, MultiplePathsRematOrder) {
     Rematerializer::DependencyReuseInfo DRI;
     const unsigned MBB1 = 1;
     const RegisterIdx Add02 = 3;
-    RW->rematerializeToRegion(Add02, MBB1, DRI);
+    RW.rematerializeToBlock(Add02, MBB1, DRI);
   });
 }
 
-/// Rematerializes a single register to multiple regions, tracking that
+/// Rematerializes a single register to multiple blocks, tracking that
 /// rematerializations are linked correctly and making sure that the original
 /// register is deleted automatically when it no longer has any uses.
-TEST_F(RematerializerTest, MultiRegionsRemat) {
+TEST_F(RematerializerTest, MultiBlocksRemat) {
   StringRef MIRBody = R"MIR(
   bb.0:
     %0:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 0, implicit $exec, implicit $mode
@@ -372,14 +458,14 @@ TEST_F(RematerializerTest, MultiRegionsRemat) {
     const RegisterIdx Cst0 = 0;
 
     // Rematerialization to MBB1.
-    const RegisterIdx RematBB1 = RW->rematerializeToRegion(Cst0, MBB1, DRI);
+    const RegisterIdx RematBB1 = RW.rematerializeToBlock(Cst0, MBB1, DRI);
     RW.addMIs(MBB1, 1);
     ASSERT_REGION_SIZES();
     EXPECT_REMAT(RematBB1, Cst0, MBB1, 1);
 
     // Rematerialization to MBB2.
     DRI.clear();
-    const RegisterIdx RematBB2 = RW->rematerializeToRegion(Cst0, MBB2, DRI);
+    const RegisterIdx RematBB2 = RW.rematerializeToBlock(Cst0, MBB2, DRI);
     RW.addMIs(MBB2, 1);
     ASSERT_REGION_SIZES();
     EXPECT_REMAT(RematBB2, Cst0, MBB2, 2);
@@ -387,7 +473,7 @@ TEST_F(RematerializerTest, MultiRegionsRemat) {
     // Rematerialization to MBB3. Rematerializing to the last original user
     // deletes the original register.
     DRI.clear();
-    const RegisterIdx RematBB3 = RW->rematerializeToRegion(Cst0, MBB3, DRI);
+    const RegisterIdx RematBB3 = RW.rematerializeToBlock(Cst0, MBB3, DRI);
     RW.moveMIs(MBB0, MBB3, 1);
     ASSERT_REGION_SIZES();
     EXPECT_REMAT(RematBB3, Cst0, MBB3, 1);
@@ -425,7 +511,7 @@ TEST_F(RematerializerTest, MultiStep) {
     // implicit def that is non-ignorable so it cannot be rematerialized. The
     // constant 0 remains in the first block because it has a user there, but
     // the add is deleted.
-    RW->rematerializeToRegion(Add01, MBB1, DRI);
+    RW.rematerializeToBlock(Add01, MBB1, DRI);
     RW.removeMIs(MBB0, 1).addMIs(MBB1, 2);
     ASSERT_REGION_SIZES();
     EXPECT_REMAT(RematCst0, Cst0, MBB1, 1);
@@ -435,7 +521,7 @@ TEST_F(RematerializerTest, MultiStep) {
     // indirectly rematerialize RematAdd01; make sure the latter's
     // rematerialization's origin is the original register, not RematAdd01.
     DRI.clear().reuse(RematCst0);
-    RW->rematerializeToRegion(Add22, MBB2, DRI);
+    RW.rematerializeToBlock(Add22, MBB2, DRI);
     RW.moveMIs(MBB1, MBB2, 2);
     ASSERT_REGION_SIZES();
     EXPECT_REMAT(RematRematAdd01, Add01, MBB2, 1);
@@ -443,10 +529,10 @@ TEST_F(RematerializerTest, MultiStep) {
   });
 }
 
-/// Checks that it is possible to rematerialize inside a region that was
-/// rendered empty by previous rematerializations (as long as the region ends
-/// with a terminator).
-TEST_F(RematerializerTest, EmptyRegion) {
+/// Checks that it is possible to rematerialize inside a block that was
+/// rendered empty by previous rematerializations, whether or not the block ends
+/// with a terminator.
+TEST_F(RematerializerTest, EmptyBlock) {
   StringRef MIRBody = R"MIR(
   bb.0:
     %0:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 0, implicit $exec, implicit $mode
@@ -471,22 +557,22 @@ TEST_F(RematerializerTest, EmptyRegion) {
     const RegisterIdx Cst0 = 0, Cst1 = 1, Cst2 = 2, Cst3 = 3;
 
     // After rematerializing %2 and %3 to bb.3, their respective original
-    // defining regions are empty. %2's region ends at the end of its parent
-    // block, whereas %3's region ends at a terminator MI (S_BRANCH).
-    RW->rematerializeToRegion(Cst2, MBB3, DRI);
-    RW->rematerializeToRegion(Cst3, MBB3, DRI.clear());
+    // defining blocks are empty. %2's block ends without a terminator, whereas
+    // %3's block ends with a terminator MI (S_BRANCH).
+    RW.rematerializeToBlock(Cst2, MBB3, DRI);
+    RW.rematerializeToBlock(Cst3, MBB3, DRI.clear());
     RW.removeMIs(MBB1, 1).removeMIs(MBB2, 1).addMIs(MBB3, 2);
     ASSERT_REGION_SIZES();
 
-    // Move %0 to the empty MBB1 block/region.
+    // Move %0 to the empty MBB1 block.
     const RegisterIdx RematCst0 =
-        RW->rematerializeToRegion(Cst0, MBB1, DRI.clear());
-    RW->transferRegionUsers(Cst0, RematCst0, MBB3);
+        RW.rematerializeToBlock(Cst0, MBB1, DRI.clear());
+    RW.transferBlockUsers(Cst0, RematCst0, MBB3);
 
-    // Move %1 to the empty MBB2 region, right before the S_BRANCH terminator.
+    // Move %1 to the MBB2 block, right before the S_BRANCH terminator.
     const RegisterIdx RematCst1 = RW->rematerializeToPos(
-        Cst1, MBB2, RW->getRegion(MBB2).first, DRI.clear());
-    RW->transferRegionUsers(Cst1, RematCst1, MBB3);
+        Cst1, MBB2, RW.getBlock(MBB2).begin(), DRI.clear());
+    RW.transferBlockUsers(Cst1, RematCst1, MBB3);
 
     RW.removeMIs(MBB0, 2).addMIs(MBB1, 1).addMIs(MBB2, 1);
     ASSERT_REGION_SIZES();
@@ -529,7 +615,7 @@ TEST_F(RematerializerTest, SubRegRematSupport) {
     const RegisterIdx Cst01 = 0, Cst2 = 1, Cst99 = 2;
 
     // - %34 is not rematerializable because it is defined over multiple
-    // regions.
+    // blocks.
     // - %56 is not rematerializable because the second defining MI is
     // unrematerializable due to the implicit def.
     // - %78 is not rematerializable because it is read by an MI not defining it
@@ -540,7 +626,7 @@ TEST_F(RematerializerTest, SubRegRematSupport) {
                                unsigned NumExpectDefs) -> void {
       Rematerializer::DependencyReuseInfo DRI;
       EXPECT_EQ(RW->getReg(RegIdx).Defs.size(), NumExpectDefs);
-      const RegisterIdx Remat = RW->rematerializeToRegion(RegIdx, MBB1, DRI);
+      const RegisterIdx Remat = RW.rematerializeToBlock(RegIdx, MBB1, DRI);
       RW.moveMIs(MBB0, MBB1, NumExpectDefs);
       ASSERT_REGION_SIZES();
       EXPECT_REMAT(Remat, RegIdx, MBB1, 1);
@@ -592,7 +678,7 @@ TEST_F(RematerializerTest, SubRegUserTransfer) {
     // def still uses %01). This transfers a user to the rematerialization of
     // %01 and adds the rematerialization of %01 as a rematerializable
     // dependency to %23.
-    RW->transferUser(Cst01, RematCst01, MBB1, *Cst23FirstDef);
+    RW->transferUser(Cst01, RematCst01, *Cst23FirstDef);
     EXPECT_NUM_USERS(Cst01, 1);
     EXPECT_NUM_USERS(RematCst01, 1);
     EXPECT_NUM_USERS(Cst23, 1);
@@ -601,7 +687,7 @@ TEST_F(RematerializerTest, SubRegUserTransfer) {
     // Have the second def of %23 use the rematerialization of %01 as well. This
     // transfers a user to the rematerialization of %01 and removes %01 as a
     // rematerializable dependency of %23.
-    RW->transferUser(Cst01, RematCst01, MBB1, *Cst23SecondDef);
+    RW->transferUser(Cst01, RematCst01, *Cst23SecondDef);
     EXPECT_NUM_USERS(Cst01, 0);
     EXPECT_NUM_USERS(RematCst01, 2);
     EXPECT_NUM_DEPENDENCIES(Cst23, 1);
@@ -663,7 +749,7 @@ TEST_F(RematerializerTest, SubRegRollback) {
     MachineInstr *Unremat0 = GetNextMI(GetDefMI(Cst01, 0));
     MachineInstr *Unremat1 = GetNextMI(GetDefMI(Cst01, 1));
     const RegisterIdx RematCst01 =
-        RW->rematerializeToRegion(Cst01, MBB3, DRI.clear());
+        RW.rematerializeToBlock(Cst01, MBB3, DRI.clear());
     RW.moveMIs(MBB0, MBB3, 2);
     ASSERT_REGION_SIZES();
     EXPECT_REMAT(RematCst01, Cst01, MBB3, 1);
@@ -679,7 +765,7 @@ TEST_F(RematerializerTest, SubRegRollback) {
     MachineBasicBlock::iterator EndOfMBB1 =
         std::next(GetDefMI(Cst23, 1)->getIterator());
     const RegisterIdx RematCst23 =
-        RW->rematerializeToRegion(Cst23, MBB3, DRI.clear());
+        RW.rematerializeToBlock(Cst23, MBB3, DRI.clear());
     RW.moveMIs(MBB1, MBB3, 2);
     ASSERT_REGION_SIZES();
     EXPECT_REMAT(RematCst23, Cst23, MBB3, 1);
@@ -697,9 +783,9 @@ TEST_F(RematerializerTest, SubRegRollback) {
     MachineBasicBlock::iterator EndOfMBB2 =
         std::next(GetDefMI(Cst67, 1)->getIterator());
     const RegisterIdx RematCst45 =
-        RW->rematerializeToRegion(Cst45, MBB3, DRI.clear());
+        RW.rematerializeToBlock(Cst45, MBB3, DRI.clear());
     const RegisterIdx RematCst67 =
-        RW->rematerializeToRegion(Cst67, MBB3, DRI.clear());
+        RW.rematerializeToBlock(Cst67, MBB3, DRI.clear());
     RW.moveMIs(MBB2, MBB3, 4);
     ASSERT_REGION_SIZES();
     EXPECT_REMAT(RematCst45, Cst45, MBB3, 1);
@@ -778,10 +864,10 @@ TEST_F(RematerializerTest, ExtendToNewUsersFullMaskCreatesSubRanges) {
     // Transferring the full-register user first must still create subranges for
     // the subregister-tracked interval; without them the subsequent .sub0 user
     // would leave VirtRegRewriter asserting.
-    RW->transferUser(Cst0, RematCst0, MBB1, *NopFull);
+    RW->transferUser(Cst0, RematCst0, *NopFull);
     ASSERT_TRUE(RW.LIS.getInterval(DefReg).hasSubRanges());
 
-    RW->transferUser(Cst0, RematCst0, MBB1, *NopSub0);
+    RW->transferUser(Cst0, RematCst0, *NopSub0);
     EXPECT_TRUE(RW.LIS.getInterval(DefReg).hasSubRanges());
   });
 }
@@ -827,9 +913,9 @@ TEST_F(RematerializerTest, SplitSubRegDeadDef) {
         Rematerializer::DependencyReuseInfo DRI;
         const unsigned MBB0 = 0, MBB1 = 1;
         const RegisterIdx Add = 0;
-        RW->rematerializeToRegion(Add, MBB1, DRI);
+        RW.rematerializeToBlock(Add, MBB1, DRI);
 
-        // The add is moved to another region.
+        // The add is moved to another block.
         RW.moveMIs(MBB0, MBB1, 1);
         // The sub1 def is dead and deleted.
         RW.removeMIs(MBB0, 1);
@@ -863,8 +949,8 @@ TEST_F(RematerializerTest, RemoveEmptySubRanges) {
     Rematerializer::DependencyReuseInfo DRI;
     const unsigned MBB1 = 1;
     const RegisterIdx FullUndefUse = 0, PartialUndefUse = 1;
-    RW->rematerializeToRegion(FullUndefUse, MBB1, DRI);
-    RW->rematerializeToRegion(PartialUndefUse, MBB1, DRI.clear());
+    RW.rematerializeToBlock(FullUndefUse, MBB1, DRI);
+    RW.rematerializeToBlock(PartialUndefUse, MBB1, DRI.clear());
   });
 }
 
@@ -916,13 +1002,12 @@ TEST_F(RematerializerTest, DeadDefCascadeDeletion) {
         ASSERT_EQ(RW->getNumRegs(), 6U);
 
         // Rematerialize %addDie along with %cst0Die right after %cst2.
-        RW->rematerializeToRegion(AddDie, MBB1, DRI.reuse(Cst1Die));
+        RW.rematerializeToBlock(AddDie, MBB1, DRI.reuse(Cst1Die));
         RW.moveMIs(MBB0, MBB1, 2);
 
-        // %cst2 and %add are moved to their using region.
-        RW->rematerializeToRegion(Cst2, MBB2, DRI.clear());
-        RW->rematerializeToRegion(Add, MBB2,
-                                  DRI.clear().reuse(MultidefDontDie));
+        // %cst2 and %add are moved to their using block.
+        RW.rematerializeToBlock(Cst2, MBB2, DRI.clear());
+        RW.rematerializeToBlock(Add, MBB2, DRI.clear().reuse(MultidefDontDie));
         RW.moveMIs(MBB1, MBB2, 2);
 
         // The rematerialization of %add makes %multidef.sub1 become a dead def.
@@ -970,7 +1055,7 @@ TEST_F(RematerializerTest, Rollback) {
     const RegisterIdx Cst0 = 0, Cst1 = 1;
 
     // Rematerialize %0 to MBB1, taking one user from the original register.
-    RegisterIdx RematCst0MBB1 = RW->rematerializeToRegion(Cst0, MBB1, DRI);
+    RegisterIdx RematCst0MBB1 = RW.rematerializeToBlock(Cst0, MBB1, DRI);
     RW.addMIs(MBB1, 1).addRematRegs(1);
     ASSERT_REGION_SIZES();
     ASSERT_NUM_REMAT_REGS();
@@ -981,11 +1066,11 @@ TEST_F(RematerializerTest, Rollback) {
     // Rematerialize %0 to MBB2 and %1 to MBB1/MBB2; each rematerialization ends
     // up with a single user and both original registers are deleted.
     RegisterIdx RematCst0MBB2 =
-        RW->rematerializeToRegion(Cst0, MBB2, DRI.clear());
+        RW.rematerializeToBlock(Cst0, MBB2, DRI.clear());
     RegisterIdx RematCst1MBB1 =
-        RW->rematerializeToRegion(Cst1, MBB1, DRI.clear());
+        RW.rematerializeToBlock(Cst1, MBB1, DRI.clear());
     RegisterIdx RematCst1MBB2 =
-        RW->rematerializeToRegion(Cst1, MBB2, DRI.clear());
+        RW.rematerializeToBlock(Cst1, MBB2, DRI.clear());
 
     RW.removeMIs(MBB0, 2).addMIs(MBB1, 1).addMIs(MBB2, 2).addRematRegs(3);
     ASSERT_REGION_SIZES();
@@ -1041,7 +1126,7 @@ TEST_F(RematerializerTest, RollbackInvalidInsertPos) {
 
     auto RematToMBB1 = [&](RegisterIdx RegIdx) -> void {
       // Rematerialize %RegIdx to MBB1, deleting the original register.
-      RW->rematerializeToRegion(RegIdx, MBB1, DRI.clear());
+      RW.rematerializeToBlock(RegIdx, MBB1, DRI.clear());
       RW.moveMIs(MBB0, MBB1, 1);
       ASSERT_REGION_SIZES();
     };
@@ -1052,9 +1137,9 @@ TEST_F(RematerializerTest, RollbackInvalidInsertPos) {
 
     auto RollbackAndCheckOriginalOrder = [&]() -> void {
       // Rollback and check for correct instruction order in the original
-      // defining region. The asserts on region sizes ensure that all original
+      // defining block. The asserts on block sizes ensure that all original
       // registers were indeed deleted and will be re-created in the original
-      // region.
+      // block.
       Rollback.rollback(*RW);
       RW.moveMIs(MBB1, MBB0, 3);
       ASSERT_REGION_SIZES();
@@ -1141,7 +1226,7 @@ TEST_F(RematerializerTest, RollbackNextPosIsRemat) {
 
     // This rematerialization is created right after %2, which is later
     // rematerialized. It is *not* recorded by the rollbacker.
-    RegisterIdx RematCst0 = RW->rematerializeToRegion(Cst0, MBB1, DRI.clear());
+    RegisterIdx RematCst0 = RW.rematerializeToBlock(Cst0, MBB1, DRI.clear());
     ExpectSeq(RW->getReg(Cst2).getFirstDef(),
               RW->getReg(RematCst0).getFirstDef());
     ExpectSeq(RW->getReg(RematCst0).getFirstDef(), Nop1);
@@ -1150,20 +1235,20 @@ TEST_F(RematerializerTest, RollbackNextPosIsRemat) {
 
     // This rematerialization is created right after %3, which is later
     // rematerialized. It is recorded by the rollbacker.
-    RegisterIdx RematCst1 = RW->rematerializeToRegion(Cst1, MBB2, DRI.clear());
+    RegisterIdx RematCst1 = RW.rematerializeToBlock(Cst1, MBB2, DRI.clear());
     ExpectSeq(RW->getReg(Cst3).getFirstDef(),
               RW->getReg(RematCst1).getFirstDef());
     ExpectSeq(RW->getReg(RematCst1).getFirstDef(), Nop2);
 
-    RegisterIdx RematCst2 = RW->rematerializeToRegion(Cst2, MBB3, DRI.clear());
-    RegisterIdx RematCst3 = RW->rematerializeToRegion(Cst3, MBB3, DRI.clear());
+    RegisterIdx RematCst2 = RW.rematerializeToBlock(Cst2, MBB3, DRI.clear());
+    RegisterIdx RematCst3 = RW.rematerializeToBlock(Cst3, MBB3, DRI.clear());
 
     ExpectSeq(RW->getReg(RematCst2).getFirstDef(),
               RW->getReg(RematCst3).getFirstDef());
     ExpectSeq(RW->getReg(RematCst3).getFirstDef(), Nop3);
 
     // After rollback, %2 and %3 should be re-created at the beginning of their
-    // respective original region.
+    // respective original block.
     Rollback.rollback(*RW);
 
     // The rematerialization of %0 was not recorded so isn't rolled back, %2 is
@@ -1173,7 +1258,7 @@ TEST_F(RematerializerTest, RollbackNextPosIsRemat) {
     ExpectSeq(RW->getReg(RematCst0).getFirstDef(), Nop1);
 
     // The rematerialization of %1 was recorded so is rolled back, %3 is
-    // re-created before the S_NOP in its region.
+    // re-created before the S_NOP in its block.
     ExpectSeq(RW->getReg(Cst3).getFirstDef(), Nop2);
   });
 }
@@ -1210,7 +1295,7 @@ TEST_F(RematerializerTest, RegionEndNotRematerializable) {
       MIRBody,
       [&](RematerializerWrapper &RW) {
         Rematerializer::DependencyReuseInfo DRI;
-        const unsigned MBB0Top = 0, MBB0Bot = 1, MBB1 = 2;
+        const unsigned MBB0Top = 0, MBB0Bot = 1, MBB1Region = 2;
         const RegisterIdx Cst0 = 0, Cst1 = 1;
 
         MachineBasicBlock::iterator SplitDef =
@@ -1224,9 +1309,9 @@ TEST_F(RematerializerTest, RegionEndNotRematerializable) {
 
         // Rematerializing the other registers empties both regions in bb.0.
         // The first region must still be bounded by %split's defining MI.
-        RW->rematerializeToRegion(Cst0, MBB1, DRI);
-        RW->rematerializeToRegion(Cst1, MBB1, DRI.clear());
-        RW.moveMIs(MBB0Top, MBB1, 1).moveMIs(MBB0Bot, MBB1, 1);
+        RW.rematerializeToRegion(Cst0, MBB1Region, DRI);
+        RW.rematerializeToRegion(Cst1, MBB1Region, DRI.clear());
+        RW.moveMIs(MBB0Top, MBB1Region, 1).moveMIs(MBB0Bot, MBB1Region, 1);
         ASSERT_EQ(RW->getRegion(MBB0Top).second, SplitDef);
         ASSERT_REGION_SIZES();
       },
@@ -1273,7 +1358,7 @@ TEST_F(RematerializerTest, DeadDefRegionEnd) {
       MIRBody,
       [&](RematerializerWrapper &RW) {
         Rematerializer::DependencyReuseInfo DRI;
-        const unsigned MBB0Top = 0, MBB0Bot = 1, MBB1 = 2;
+        const unsigned MBB0Top = 0, MBB0Bot = 1, MBB1Region = 2;
         const RegisterIdx Add = 1;
 
         // Only %cst and %add are rematerializable.
@@ -1284,8 +1369,8 @@ TEST_F(RematerializerTest, DeadDefRegionEnd) {
         // Rematerializing %add to bb.1 deletes the sub1 definition of
         // %multidef, which is the first region's upper bound. The bound must
         // move to the next MI.
-        RW->rematerializeToRegion(Add, MBB1, DRI);
-        RW.moveMIs(MBB0Bot, MBB1, 1);
+        RW.rematerializeToRegion(Add, MBB1Region, DRI);
+        RW.moveMIs(MBB0Bot, MBB1Region, 1);
         ASSERT_EQ(RW->getRegion(MBB0Top).second, Sub0Def->getIterator());
         ASSERT_REGION_SIZES();
       },
@@ -1336,7 +1421,7 @@ TEST_F(RematerializerTest, ZeroGapRegionDeadDefEnd) {
       MIRBody,
       [&](RematerializerWrapper &RW) {
         Rematerializer::DependencyReuseInfo DRI;
-        const unsigned MBB0Top = 0, MBB0Bot = 1, MBB1 = 2;
+        const unsigned MBB0Top = 0, MBB0Bot = 1, MBB1Region = 2;
         const RegisterIdx Add = 1;
 
         // Only %cst and %add are rematerializable.
@@ -1349,8 +1434,8 @@ TEST_F(RematerializerTest, ZeroGapRegionDeadDefEnd) {
         // %multidef, which is simultaneously the first region's upper bound
         // and the second region's (inclusive) first instruction. Both
         // boundaries must move to the next MI together.
-        RW->rematerializeToRegion(Add, MBB1, DRI);
-        RW.removeMIs(MBB0Bot, 1).moveMIs(MBB0Bot, MBB1, 1);
+        RW.rematerializeToRegion(Add, MBB1Region, DRI);
+        RW.removeMIs(MBB0Bot, 1).moveMIs(MBB0Bot, MBB1Region, 1);
         ASSERT_EQ(RW->getRegion(MBB0Top).second, Sub0Def->getIterator());
         ASSERT_EQ(RW->getRegion(MBB0Bot).first, Sub0Def->getIterator());
         ASSERT_REGION_SIZES();
@@ -1399,7 +1484,7 @@ TEST_F(RematerializerTest, ZeroGapRegionRematRecedesBound) {
         // region's lower bound recedes to the new copy. The first region's
         // upper bound must recede to the exact same position, not any
         // further back, or it will wrongly exclude its own remaining content.
-        RW->rematerializeToRegion(Cst, MBB0Bot, DRI);
+        RW.rematerializeToRegion(Cst, MBB0Bot, DRI);
         RW.removeMIs(MBB0Top, 1).addMIs(MBB0Bot, 1);
         ASSERT_EQ(RW->getRegion(MBB0Top).second, RW->getRegion(MBB0Bot).first);
         ASSERT_REGION_SIZES();
@@ -1475,7 +1560,7 @@ TEST_F(RematerializerTest, RollbackZeroGapRegion) {
         ASSERT_EQ(RW->getRegion(MBB0Top).second, RW->getRegion(MBB0Bot).first);
         ASSERT_REGION_SIZES();
 
-        RegisterIdx R1 = RW->rematerializeToRegion(Cst, MBB0Bot, DRI);
+        RegisterIdx R1 = RW.rematerializeToRegion(Cst, MBB0Bot, DRI);
         RW.removeMIs(MBB0Top, 1).addMIs(MBB0Bot, 1);
         ASSERT_REGION_SIZES();
 
@@ -1483,7 +1568,7 @@ TEST_F(RematerializerTest, RollbackZeroGapRegion) {
         // invalidates %cst's re-creation position (the first rematerialization)
         // in the rollbacker and replaces it with the next valid position (the
         // second rematerialization).
-        RW->rematerializeToRegion(R1, MBB0Bot, DRI.clear());
+        RW.rematerializeToRegion(R1, MBB0Bot, DRI.clear());
         ASSERT_REGION_SIZES();
 
         // Rolling back must leave region sizes and boundaries identical to the

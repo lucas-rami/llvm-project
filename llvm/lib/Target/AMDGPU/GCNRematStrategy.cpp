@@ -18,9 +18,11 @@
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
 #include "llvm/CodeGen/RegisterPressure.h"
+#include "llvm/CodeGen/Rematerializer.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/MC/LaneBitmask.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/ErrorHandling.h"
 
 #define DEBUG_TYPE "gcn-rematerialization-strategy"
 
@@ -72,6 +74,13 @@ GCNRegPressure GCNRematStrategy::RematRegions::computeMaxRegPressure(
   GCNDownwardRPTracker RPTracker(LIS);
   RPTracker.advance(Begin, End, &LiveIns[RegionIdx]);
   return RPTracker.moveMaxPressure();
+}
+
+void GCNRematStrategy::RematRegions::removeFromAllLiveMaps(Register Reg) {
+  for (GCNRPTracker::LiveRegSet &RegionLiveIns : LiveIns)
+    RegionLiveIns.erase(Reg);
+  for (GCNRPTracker::LiveRegSet &RegionLiveOuts : LiveIns)
+    RegionLiveOuts.erase(Reg);
 }
 
 void GCNRematStrategy::RematRegions::removeFromLiveMaps(
@@ -142,22 +151,99 @@ bool GCNRematStrategy::RematTargets::updateAndVerifyRPTargets(
   return TooOptimistic;
 }
 
-void GCNRematStrategy::RematCandidate::init(const RematRegions &RF,
-                                            const Rematerializer &Remater,
-                                            const MachineRegisterInfo &MRI) {
+bool GCNRematStrategy::RematCandidate::initUsers(
+    const DenseMap<MachineInstr *, unsigned> &MIRegion,
+    const SmallSet<Register, 4> &MarkedRegs, const Rematerializer &Remater) {
+  const Rematerializer::Reg &CandReg = Remater.getReg(RegIdx);
+  const MachineRegisterInfo &MRI = Remater.getMRI();
+  const LiveIntervals &LIS = Remater.getLIS();
+
+  // Reset all users.
+  Users.clear();
+
+  // Collect all of the register's users.
+  bool InvalidUsers = false, UserOutsideDefRegion = false;
+  for (MachineInstr *UserMI : CandReg.users(MRI)) {
+    // Disallow users outside regions.
+    auto UseRegion = MIRegion.find(UserMI);
+    if (UseRegion == MIRegion.end()) {
+      InvalidUsers = true;
+      return false;
+    }
+
+    UserOutsideDefRegion |= UseRegion->second != CandReg.DefRegion;
+    auto &[First, RegionUsers] = Users[UseRegion->second];
+    SlotIndex UserSlot = LIS.getInstructionIndex(*UserMI);
+    if (!First || LIS.getInstructionIndex(*First) > UserSlot)
+      First = UserMI;
+    RegionUsers.push_back(UserMI);
+  }
+  if (InvalidUsers || !UserOutsideDefRegion)
+    return false;
+
+  // Rematerializing a load into multiple using regions duplicates the
+  // memory access itself. Conservatively restrict rematerialization of loads
+  // to a single region.
+  if (Users.size() > 1 && any_of(CandReg.Defs, [](const MachineInstr *DefMI) {
+        return DefMI->mayLoad();
+      }))
+    return false;
+
+  SlotIndex RefIdx =
+      LIS.getInstructionIndex(*CandReg.getLastDef()).getRegSlot(true);
+
+  for (const auto &[UseRegion, RegionUsers] : Users) {
+    // Users cannot themselves be rematerializable.
+    if (llvm::any_of(RegionUsers.Users, [&](const MachineInstr *UserMI) {
+          assert(UserMI->getNumOperands() > 0 &&
+                 "user must have at least one operand");
+          // A user is rematerializable if its first register operand (its
+          // register def) was marked already.
+          const MachineOperand &DefMO = UserMI->getOperand(0);
+          return DefMO.isReg() && MarkedRegs.contains(DefMO.getReg());
+        }))
+      return false;
+
+    SlotIndex FirstUseIdx =
+        LIS.getInstructionIndex(*RegionUsers.FirstUser).getRegSlot(true);
+
+    // All dependencies must be available at the first use in the region.
+    if (llvm::any_of(CandReg.Dependencies, [&](RegisterIdx DepRegIdx) {
+          const Rematerializer::Reg &DepReg = Remater.getReg(DepRegIdx);
+          Register DepDefReg = DepReg.getDefReg();
+          return !Remater.isRegIdenticalAtUses(DepDefReg, DepReg.Mask, RefIdx,
+                                               {FirstUseIdx});
+        }))
+      return false;
+    if (llvm::any_of(Remater.getUnrematableDeps(RegIdx),
+                     [&](const std::pair<Register, LaneBitmask> &RegAndMask) {
+                       const auto &[Reg, Mask] = RegAndMask;
+                       return !Remater.isRegIdenticalAtUses(Reg, Mask, RefIdx,
+                                                            {FirstUseIdx});
+                     }))
+      return false;
+  }
+  return true;
+}
+
+void GCNRematStrategy::RematCandidate::finishInit(
+    const RematRegions &RF, const Rematerializer &Remater) {
   const Rematerializer::Reg &Reg = Remater.getReg(RegIdx);
   Register DefReg = Reg.getDefReg();
 
   Live |= LiveIn;
   Live |= LiveOut;
 
+  BitVector UsingRegions(Live.size());
+  for (const auto &[UseRegion, _] : Users)
+    UsingRegions.set(UseRegion);
   for (unsigned I : Live.set_bits()) {
     // If the register is both unused and live-through in the region, the
     // latter's RP is guaranteed to decrease.
-    if (!LiveIn[I] || !LiveOut[I] || Reg.Uses.contains(I))
+    if (!LiveIn[I] || !LiveOut[I] || UsingRegions[I])
       UnpredictableRPSave.set(I);
   }
-  RPSave.inc(DefReg, LaneBitmask::getNone(), Reg.Mask, MRI);
+  RPSave.inc(DefReg, LaneBitmask::getNone(), Reg.Mask, Remater.getMRI());
 
   // Estimate the difference in instruction execution frequency that will be
   // induced by the rematerialization. A rematerialization from the least
@@ -165,10 +251,11 @@ void GCNRematStrategy::RematCandidate::init(const RematRegions &RF,
   // frequency penalty (most negative frequency difference). When the register
   // has users in its defining region the original instruction(s) won't be
   // deleted so there is no frequency gain in the defining region.
-  int64_t DefOrMin =
-      Reg.hasUsersInDefRegion() ? 0 : RF.getFrequencyOrMin(Reg.DefRegion);
+  int64_t DefOrMin = UsingRegions.test(Reg.DefRegion)
+                         ? 0
+                         : RF.getFrequencyOrMin(Reg.DefRegion);
   int64_t UseOrMax = 0;
-  for (const auto &[UseRegion, _] : Reg.Uses) {
+  for (const auto &[UseRegion, _] : Users) {
     if (Reg.DefRegion == UseRegion)
       continue;
     UseOrMax += RF.getFrequencyOrMax(UseRegion);
@@ -205,6 +292,44 @@ void GCNRematStrategy::RematCandidate::update(const RematTargets &Targets) {
   }
 }
 
+void GCNRematStrategy::RematCandidate::deleteUser(const MachineInstr &DelMI,
+                                                  const LiveIntervals &LIS) {
+  // We don't know which region the instruction is a part of so we are forced to
+  // iterate over all of them.
+  for (auto &[UseRegion, RegionUsers] : Users) {
+    auto *UserIt = RegionUsers.Users.begin();
+    do {
+      if (*UserIt != &DelMI)
+        continue;
+      if (RegionUsers.FirstUser != &DelMI) {
+        RegionUsers.Users.erase(UserIt);
+        return;
+      }
+      // When the deleted user is the first instruction, it changes the
+      // rematerialization positon in the region.
+      if (RegionUsers.Users.size() == 1) {
+        // This deletes the rematerialization region completely.
+        Users.erase(UseRegion);
+        return;
+      }
+
+      // Determine the new earliest instruction / insertion position in the
+      // region.
+      SlotIndex MinSlot;
+      for (MachineInstr *UserMI : RegionUsers.Users) {
+        if (UserMI == &DelMI)
+          continue;
+        SlotIndex UserSlot = LIS.getInstructionIndex(*UserMI);
+        if (!MinSlot.isValid() || UserSlot < MinSlot) {
+          MinSlot = UserSlot;
+          RegionUsers.FirstUser = UserMI;
+        }
+      }
+    } while (++UserIt != RegionUsers.Users.end());
+  }
+  llvm_unreachable("user does not exist");
+}
+
 bool GCNRematStrategy::RematCandidate::maybeBeneficial(
     const RematTargets &Targets) const {
   for (unsigned I : Targets.ExcessRP.set_bits()) {
@@ -224,16 +349,62 @@ void GCNRematStrategy::RematCandidate::rematerialize(
     DRI.reuse(DepRegIdx);
 
   // Rematerialize once per using region, except in the defining region.
-  SmallVector<unsigned, 8> RematRegions;
-  RematRegions.reserve(Reg.Uses.size());
-  for (const auto &[UseRegion, _] : Reg.Uses) {
-    if (Reg.DefRegion != UseRegion)
-      RematRegions.push_back(UseRegion);
-  }
-  for (const unsigned UseRegion : RematRegions) {
+  const unsigned DefRegion = Reg.DefRegion;
+  for (const auto &[UseRegion, RegionUsers] : Users) {
+    if (DefRegion == UseRegion)
+      continue;
     Rematerializer::DependencyReuseInfo RegionDRI(DRI);
-    Remater.rematerializeToRegion(RegIdx, UseRegion, RegionDRI);
+    unsigned NewRegIdx = Remater.rematerializeToPos(
+        RegIdx, UseRegion, RegionUsers.FirstUser, RegionDRI);
+    Remater.transferUsers(RegIdx, NewRegIdx, RegionUsers.Users);
   }
+}
+
+void GCNRematStrategy::rematerializerNoteRegWillBeDeleted(
+    const Rematerializer &Remater, RegisterIdx RegIdx) {
+  unsigned CandIdx = DefRegToCandIdx[RegIdx];
+  const Rematerializer::Reg &Reg = Remater.getReg(RegIdx);
+  const bool RegPermanentlyDead = Remater.isPermanentlyDead(RegIdx);
+  if (CandIdx == Rematerializer::NoReg) {
+    // The strategy cannot cause a non-candidate register to be deleted through
+    // regular rematerializations, so this must come from dead-def elimination.
+    // We must still remove the register from all live maps.
+    assert(RegPermanentlyDead && "non-candidate deletd by remat");
+    Regions.removeFromAllLiveMaps(Reg.getDefReg());
+    return;
+  }
+
+  // Candidates cannot be users of other candidates so no other candidate's
+  // users can change as a result of the deletion.
+  RematCandidate &Cand = Candidates[CandIdx];
+  Regions.removeFromLiveMaps(Reg.getDefReg(), Cand.LiveIn, Cand.LiveOut);
+  // The deletion could come from dead-def elimination (permanently dead
+  // register) and not from explicit rematerialization by the strategy; in
+  // such cases there is nothing to rollback.
+  if (!RegPermanentlyDead && Recorder) {
+    Recorder->LiveMapUpdates.emplace_back(Cand.RegIdx, Cand.LiveIn,
+                                          Cand.LiveOut);
+  }
+}
+
+void GCNRematStrategy::rematerializerNoteMIWillBeDeleted(
+    const Rematerializer &Remater, MachineInstr &MI) {
+  // When rematerializing causes dead instructions to be eliminated, we have to
+  // reflect the elimination in candidates' users. This should be exceedingly
+  // rare.
+  SmallDenseSet<Register, 2> UsedRegs;
+  for (const MachineOperand &MO : MI.all_uses()) {
+    Register Reg = MO.getReg();
+    if (Reg.isVirtual() && !UsedRegs.insert(Reg).second)
+      continue;
+    auto RegIdx = Remater.getRegIdx(Reg);
+    if (RegIdx == Rematerializer::NoReg ||
+        DefRegToCandIdx[RegIdx] == Rematerializer::NoReg)
+      continue;
+    RematCandidate &Cand = Candidates[DefRegToCandIdx[RegIdx]];
+    Cand.deleteUser(MI, LIS);
+  }
+  return;
 }
 
 void GCNRematStrategy::rematerializeFor(
@@ -247,8 +418,9 @@ void GCNRematStrategy::rematerializeFor(
   if (Targets.allAchieved())
     return;
   if (!CandidatesCreated) {
-    Remater.analyze();
-    createCandidates();
+    DenseMap<MachineInstr *, unsigned> MIRegion;
+    Remater.analyze(MIRegion);
+    createCandidates(MIRegion);
   }
 
   LLVM_DEBUG({
@@ -296,7 +468,6 @@ void GCNRematStrategy::rematerializeFor(
     // are no longer useful to decrease RP.
     while (!CandidateOrder.empty()) {
       const RematCandidate &Cand = Candidates[CandidateOrder.back()];
-      const Rematerializer::Reg &Reg = Remater.getReg(Cand.RegIdx);
 
       // When previous rematerializations in this round have already satisfied
       // RP targets in all regions this rematerialization can impact, we have a
@@ -334,7 +505,7 @@ void GCNRematStrategy::rematerializeFor(
           if (LI.hasSubRanges() && MO.getSubReg())
             LM = TRI.getSubRegIndexLaneMask(MO.getSubReg());
 
-          for (const auto &[UseRegion, _] : Reg.Uses) {
+          for (const auto &[UseRegion, _] : Cand.Users) {
             if (UseRegion == Reg.DefRegion)
               continue;
             LaneBitmask LiveInMask = Regions.getLiveIns(UseRegion).at(UseReg);
@@ -356,11 +527,6 @@ void GCNRematStrategy::rematerializeFor(
       // then rematerialize the register.
       LLVM_DEBUG(dbgs() << "** REMAT " << Remater.printRematReg(Cand.RegIdx)
                         << '\n');
-      Regions.removeFromLiveMaps(Reg.getDefReg(), Cand.LiveIn, Cand.LiveOut);
-      if (Recorder) {
-        Recorder->LiveMapUpdates.emplace_back(Cand.RegIdx, Cand.LiveIn,
-                                              Cand.LiveOut);
-      }
       Cand.rematerialize(Remater);
 
       // Adjust RP targets. The save is guaranteed in regions in which the
@@ -405,23 +571,19 @@ void GCNRematStrategy::rematerializeFor(
     (*MaxPressure)[RegionIdx] = Targets.RPTargets[RegionIdx].getCurrentRP();
 }
 
-void GCNRematStrategy::createCandidates() {
+void GCNRematStrategy::createCandidates(
+    const DenseMap<MachineInstr *, unsigned> &MIRegion) {
   CandidatesCreated = true;
 
   // Set of registers already marked for potential remterialization; used to
   // avoid rematerialization chains.
   SmallSet<Register, 4> MarkedRegs;
 
-  // Map registers to candidate indices. Use ~0u as null value since 0 is a
-  // valid index.
-  IndexedMap<unsigned, VirtReg2IndexFunctor> DefRegToCandIdx(~0u);
   DefRegToCandIdx.resize(MRI.getNumVirtRegs());
   const unsigned NumRegions = Regions.size();
 
   for (unsigned RegIdx = 0, E = Remater.getNumRegs(); RegIdx < E; ++RegIdx) {
     const Rematerializer::Reg &CandReg = Remater.getReg(RegIdx);
-    if (!CandReg.hasUsersOutsideDefRegion())
-      continue;
 
     // Rematerialization moves the defining instruction into the region of its
     // uses, which may sit under different control dependencies (e.g., across a
@@ -430,14 +592,6 @@ void GCNRematStrategy::createCandidates() {
     // mirrors the check MachineSink performs before sinking an instruction.
     if (any_of(CandReg.Defs,
                [](const MachineInstr *DefMI) { return DefMI->isConvergent(); }))
-      continue;
-
-    // Rematerializing a load into multiple using regions duplicates the
-    // memory access itself. Conservatively restrict rematerialization of loads
-    // to a single region.
-    if (CandReg.Uses.size() > 1 &&
-        any_of(CandReg.Defs,
-               [](const MachineInstr *DefMI) { return DefMI->mayLoad(); }))
       continue;
 
     // We further filter the registers that we can rematerialize based on our
@@ -452,13 +606,15 @@ void GCNRematStrategy::createCandidates() {
         }))
       continue;
 
-    if (!candidateHasValidUsers(RegIdx, MarkedRegs))
-      continue;
-
     Register DefReg = CandReg.getDefReg();
-    MarkedRegs.insert(DefReg);
-    DefRegToCandIdx[DefReg] = static_cast<unsigned>(Candidates.size());
-    Candidates.emplace_back(RegIdx, NumRegions);
+    RematCandidate &Cand = Candidates.emplace_back(RegIdx, NumRegions);
+    if (Cand.initUsers(MIRegion, MarkedRegs, Remater)) {
+      MarkedRegs.insert(DefReg);
+      DefRegToCandIdx[DefReg] = static_cast<unsigned>(Candidates.size() - 1);
+    } else {
+      // Invalid users, the candidate is invalid.
+      Candidates.pop_back();
+    }
   }
 
   // Initialize the LiveIn and LiveOut sets of all candidates. This is more
@@ -481,49 +637,7 @@ void GCNRematStrategy::createCandidates() {
   }
 
   for (RematCandidate &Cand : Candidates)
-    Cand.init(Regions, Remater, MRI);
-}
-
-bool GCNRematStrategy::candidateHasValidUsers(
-    RegisterIdx CandIdx, const SmallSet<Register, 4> &MarkedRegs) const {
-  const Rematerializer::Reg &CandReg = Remater.getReg(CandIdx);
-  SlotIndex RefIdx =
-      LIS.getInstructionIndex(*CandReg.getLastDef()).getRegSlot(true);
-
-  for (const auto &[UseRegion, Users] : CandReg.Uses) {
-    // Users cannot themselves be rematerializable.
-    if (llvm::any_of(Users, [&](const MachineInstr *UserMI) {
-          assert(UserMI->getNumOperands() > 0 &&
-                 "user must have at least one operand");
-          // A user is rematerializable if its first register operand (its
-          // register def) was marked already.
-          const MachineOperand &DefMO = UserMI->getOperand(0);
-          return DefMO.isReg() && MarkedRegs.contains(DefMO.getReg());
-        }))
-      return false;
-
-    MachineInstr *FirstUseMI = CandReg.getRegionUseBounds(UseRegion, LIS).first;
-    assert(FirstUseMI && "there must be a user in the region");
-    SlotIndex FirstUseIdx =
-        LIS.getInstructionIndex(*FirstUseMI).getRegSlot(true);
-
-    // All dependencies must be available at the first use in the region.
-    if (llvm::any_of(CandReg.Dependencies, [&](RegisterIdx DepRegIdx) {
-          const Rematerializer::Reg &DepReg = Remater.getReg(DepRegIdx);
-          Register DepDefReg = DepReg.getDefReg();
-          return !Remater.isRegIdenticalAtUses(DepDefReg, DepReg.Mask, RefIdx,
-                                               {FirstUseIdx});
-        }))
-      return false;
-    if (llvm::any_of(Remater.getUnrematableDeps(CandIdx),
-                     [&](const std::pair<Register, LaneBitmask> &RegAndMask) {
-                       const auto &[Reg, Mask] = RegAndMask;
-                       return !Remater.isRegIdenticalAtUses(Reg, Mask, RefIdx,
-                                                            {FirstUseIdx});
-                     }))
-      return false;
-  }
-  return true;
+    Cand.finishInit(Regions, Remater);
 }
 
 void GCNRematStrategy::rollbackRecordedRemats() {
